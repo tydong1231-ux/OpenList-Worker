@@ -161,7 +161,7 @@ async function ensure(g:GalleryCtx) {
 function publicState(s:any) {
   const used=Number(s.budget_writes??(s.day===utcDay()?Number(s.day_pages)*650:0))
   const remaining=Math.max(0,Math.floor((DAILY_WRITE_BUDGET-used)/PAGE_WRITE_RESERVE))
-  return {pages:Number(s.pages),done:!!s.done,remaining_today:remaining,estimated_writes:used,write_budget:DAILY_WRITE_BUDGET,limited:remaining===0,error:String(s.error||""),completed_at:Number(s.completed_at||0),recent_at:Number(s.recent_at||0),recent_pages:Number(s.recent_pages||0),last_full_epoch:Number(s.completed_at||0)>0?(s.done?Number(s.epoch):Number(s.epoch)-1):0,last_full_pages:Number(s.last_full_pages||0),last_full_dirs:Number(s.last_full_dirs||0),full_budget:FULL_WRITE_LIMIT,refresh_due:!!s.done&&remaining>0&&Date.now()-Number(s.completed_at||0)>=AUTO_REFRESH_MS,epoch:Number(s.epoch),revision:Number(s.revision||0),syncing:Number(s.epoch)>1&&!s.done}
+  return {pages:Number(s.pages),done:!!s.done,remaining_today:remaining,estimated_writes:used,write_budget:DAILY_WRITE_BUDGET,limited:remaining===0,error:String(s.error||""),completed_at:Number(s.completed_at||0),recent_at:Number(s.recent_at||0),recent_pages:Number(s.recent_pages||0),last_full_epoch:Number(s.completed_at||0)>0?(s.done?Number(s.epoch):Number(s.epoch)-1):0,last_full_pages:Number(s.last_full_pages||0),last_full_dirs:Number(s.last_full_dirs||0),full_budget:FULL_WRITE_LIMIT,full_limited:used>FULL_WRITE_LIMIT-PAGE_WRITE_RESERVE,refresh_due:!!s.done&&remaining>0&&Date.now()-Number(s.completed_at||0)>=AUTO_REFRESH_MS,epoch:Number(s.epoch),revision:Number(s.revision||0),syncing:Number(s.epoch)>1&&!s.done}
 }
 galleryMemoryRouter.use("*",async(c,next)=>{c.header("Cache-Control","no-store, private");c.header("Referrer-Policy","no-referrer");await next()})
 // D1 single-writer lease is acquired before the network call. Every mutation is guarded
@@ -198,14 +198,16 @@ async function scanStep(g:GalleryCtx,preferRecent=false,manual=false) {
   if(publicState(s).refresh_due&&!preferRecent&&Number(s.budget_writes||0)<=FULL_WRITE_LIMIT-PAGE_WRITE_RESERVE)s=await beginFull(g,s)
   if(s.lease&&Number(s.lease_until)>now)return {...publicState(s),worked:false,busy:true}
   const fullAllowed=!s.done&&Number(s.budget_writes||0)<=FULL_WRITE_LIMIT-PAGE_WRITE_RESERVE
-  let recent=!!s.done||preferRecent||!fullAllowed||!Number(s.recent_at||0)
+  const manualFull=manual&&!preferRecent
+  if(manualFull&&!fullAllowed)return {...publicState(s),worked:false}
+  let recent=!!s.done||preferRecent||!fullAllowed||(!manualFull&&!Number(s.recent_at||0))
   const recentTask=()=>first(g.db,galleryRecentTaskSql,g.scope,visibleEpoch(s),g.scope,s.epoch,now,manual&&preferRecent?1:0,now-5*60000,now+30*60000)
   const fullTask=()=>first(g.db,galleryFullTaskSql,g.scope,s.epoch,now)
   let task=recent?await recentTask():await fullTask()
   // Keep both lanes making progress; an explicit recent refresh never advances
   // the historical cursor instead. A capped full lane may still do recent work.
   if(!task&&recent&&fullAllowed&&!(manual&&preferRecent)){recent=false;task=await fullTask()}
-  if(!task&&!recent){recent=true;task=await recentTask()}
+  if(!task&&!recent&&!manualFull){recent=true;task=await recentTask()}
   if(!task)return {...publicState(s),worked:false}
   // Atomic global budget and per-scope lease: changing mount/owner cannot reset the cap.
   const claims=await g.db.batch([
@@ -360,7 +362,7 @@ async function serialize(c:any,g:GalleryCtx,items:IndexedMedia[],epoch?:number) 
   const key=await deriveConfigEncryptionKey("private-gallery-v1:"+g.secret)
   return Promise.all(visible.map(async f=>({
     id:f.fid, name:f.name, full_path:f.full_path, folder:f.folder, kind:f.kind, size:f.size,
-    day:f.day,date_source:f.date_source,source_updated:f.source_updated||"",tag:f.tag,is_dir:false,live:live.has(f.fid),duration:Number(f.duration_seconds||0),
+    day:f.day,date_source:f.date_source,tag:f.tag,is_dir:false,live:live.has(f.fid),duration:Number(f.duration_seconds||0),
     thumb:f.thumb_enc?await decryptConfigValue(f.thumb_enc,key).then(safeThumb).catch(()=>""):"",
     // Obtain short-lived links only for selected files through the authenticated media-link API.
     sign:"",

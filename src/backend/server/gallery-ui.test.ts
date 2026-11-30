@@ -420,3 +420,14 @@ test("standalone video shares focal zoom geometry while playback controls remain
  assert.match(galleryCss,/\.video-controls\[hidden\][^{]*\{display:none!important/)
  assert.doesNotThrow(()=>new Script(galleryJs))
 })
+
+
+test("sync menu distinguishes latest upload refresh, historical progress and full receipt",()=>{
+ assert.match(galleryHtml,/id="memoryRecent"[^>]*>同步最新照片/)
+ assert.match(galleryHtml,/id="memorySync"[^>]*>加速历史索引/)
+ assert.match(galleryJs,/mode:turbo\?"full":"recent"/)
+ assert.match(galleryJs,/!memState\.full_limited/)
+ assert.match(galleryJs,/s\.last_full_pages/)
+ assert.match(galleryJs,/s\.latest_day/)
+ assert.doesNotThrow(()=>new Script(galleryJs))
+})

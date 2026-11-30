@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { DatabaseSync } from "node:sqlite"
-import { GALLERY_CRON, shouldRunGalleryCron, galleryFidLookupSql, galleryLiveLookupSql, galleryRecentSql, galleryTaskCas, galleryStatsRefreshSql, galleryRecentTaskSql, galleryFullTaskSql, galleryLaneTaskCas, galleryCompleteFullSql, galleryProgressSql, galleryPrefersRecent, galleryLaneBudget } from "./gallery-memory"
+import { GALLERY_CRON, shouldRunGalleryCron, galleryFidLookupSql, galleryLiveLookupSql, galleryRecentSql, galleryTaskCas, galleryStatsRefreshSql, galleryRecentTaskSql, galleryFullTaskSql, galleryLaneTaskCas, galleryCompleteFullSql, galleryProgressSql, galleryPrefersRecent, galleryLaneBudget, galleryNeedsFullSql } from "./gallery-memory"
 
 test("cron interleaves incremental slots every 15 minutes and historical slots every five minutes",()=>{
   const at=(h:number,m:number)=>Date.UTC(2026,10,25,h,m)
@@ -131,5 +131,17 @@ test("full receipt is not written until every discovered directory has completed
     db.exec("UPDATE private_gallery_state SET epoch=2,done=0,pages=0,lease='three';INSERT INTO private_gallery_queue VALUES('s',2,'root',0,0)")
     finish.run(3000,"s","three")
     assert.equal(state().completed_at,2000);assert.equal(state().last_full_pages,845);assert.equal(state().last_full_dirs,2)
+  }finally{db.close()}
+})
+
+test("weekly full reconciliation can start on a non-recent slot after a completed pass",()=>{
+  const db=new DatabaseSync(":memory:")
+  try{
+    db.exec("CREATE TABLE private_gallery_state(done INTEGER,completed_at INTEGER);INSERT INTO private_gallery_state VALUES(1,2000)")
+    const need=db.prepare(galleryNeedsFullSql)
+    assert.equal(need.get(1999),undefined)
+    assert.ok(need.get(2000))
+    db.exec("UPDATE private_gallery_state SET done=0")
+    assert.ok(need.get(0))
   }finally{db.close()}
 })

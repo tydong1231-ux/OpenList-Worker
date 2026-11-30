@@ -77,6 +77,7 @@ export const galleryCompleteFullSql="UPDATE "+S+" SET pages=pages+1,done=CASE WH
 export const galleryProgressSql="SELECT COUNT(*) AS directories,COALESCE(SUM(CASE WHEN done=1 THEN 1 ELSE 0 END),0) AS directories_done,COALESCE(SUM(CASE WHEN checked_at>0 THEN 1 ELSE 0 END),0) AS recent_checked FROM "+Q+" WHERE scope=? AND epoch=?"
 export function galleryPrefersRecent(scheduledTime:number){return new Date(scheduledTime).getUTCMinutes()%15===0}
 export function galleryLaneBudget(recent:boolean){return recent?DAILY_WRITE_BUDGET:FULL_WRITE_LIMIT}
+export const galleryNeedsFullSql="SELECT 1 FROM "+S+" WHERE done=0 OR (done=1 AND completed_at<=?) LIMIT 1"
 
 
 
@@ -313,7 +314,7 @@ export async function runGalleryCron(env:any,scheduledTime:number) {
   const regular=new Date(scheduledTime).getUTCMinutes()%30===0,recentSlot=galleryPrefersRecent(scheduledTime)
   if(!recentSlot){
     try{
-      if(!(await first(env.DB,"SELECT 1 FROM "+S+" WHERE done=0 LIMIT 1")))return
+      if(!(await first(env.DB,galleryNeedsFullSql,Date.now()-AUTO_REFRESH_MS)))return
       const b=await first(env.DB,"SELECT write_units FROM "+B+" WHERE day=?",utcDay())
       if(Number(b?.write_units||0)>DAILY_WRITE_BUDGET-PAGE_WRITE_RESERVE)return
     }catch(e){if(missingTable(e))return;throw e}
@@ -337,7 +338,7 @@ export async function runGalleryCron(env:any,scheduledTime:number) {
     }catch{console.warn("[GalleryIdentity] PIN_RETRY")}
   }
   // Do not accelerate an unrelated stale scope's unfinished generation.
-  if(!recentSlot){const state=await getState(g);if(!state||state.done||publicState(state).limited)return}
+  if(!recentSlot){const state=await getState(g);if(!state||publicState(state).limited||(state.done&&!publicState(state).refresh_due))return}
   const result=await scanStep(g,recentSlot)
   if(result.worked)console.log("[GalleryCron] indexed page",{lane:result.recent?"recent":"full",pages:result.pages,recent_pages:result.recent_pages,found:result.found||0,done:result.done})
   // Stats are generated only by scheduled work, never by a page view.

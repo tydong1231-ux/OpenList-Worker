@@ -15,14 +15,18 @@ export const galleryMemoryRouter = new Hono()
 const DAILY_WRITE_BUDGET = 40000, PAGE_WRITE_RESERVE = 1600, PAGE_SIZE = 48, LEASE_MS = 180000, AUTO_REFRESH_MS = 7 * 24 * 60 * 60 * 1000
 export const GALLERY_CRON = "*/5 1-16 * * *"
 const HOUR=3600000, THUMB_REFRESH_MS=7*24*HOUR
+// Leave a small part of the existing shared cap for fresh uploads late in the
+// day. This is NOT an extra allowance or another concurrent worker.
+const FULL_WRITE_LIMIT=DAILY_WRITE_BUDGET-4000
+const stateLaneColumns=["recent_pages INTEGER NOT NULL DEFAULT 0","recent_at INTEGER NOT NULL DEFAULT 0","last_full_pages INTEGER NOT NULL DEFAULT 0","last_full_dirs INTEGER NOT NULL DEFAULT 0"]
 const S="private_gallery_state", Q="private_gallery_queue", I="private_gallery_items", B="private_gallery_budget"
 const A="private_gallery_stats", R="private_gallery_read_budget"
 const STATS_INTERVAL=2*HOUR, HEAVY_READ_BUDGET=500000
 const statsSchema="CREATE TABLE IF NOT EXISTS "+A+" (scope TEXT PRIMARY KEY, signature TEXT NOT NULL, updated_at INTEGER NOT NULL, payload TEXT NOT NULL)"
 const readBudgetSchema="CREATE TABLE IF NOT EXISTS "+R+" (day TEXT PRIMARY KEY, units INTEGER NOT NULL)"
 const schema = [
-  "CREATE TABLE IF NOT EXISTS "+S+" (scope TEXT PRIMARY KEY, epoch INTEGER NOT NULL DEFAULT 1, pages INTEGER NOT NULL DEFAULT 0, done INTEGER NOT NULL DEFAULT 0, day TEXT NOT NULL DEFAULT '', day_pages INTEGER NOT NULL DEFAULT 0, lease TEXT NOT NULL DEFAULT '', lease_until INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '', completed_at INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 0)",
-  "CREATE TABLE IF NOT EXISTS "+Q+" (scope TEXT NOT NULL, epoch INTEGER NOT NULL, fid TEXT NOT NULL, path TEXT NOT NULL, depth INTEGER NOT NULL, page INTEGER NOT NULL DEFAULT 0, done INTEGER NOT NULL DEFAULT 0, next_check INTEGER NOT NULL DEFAULT 0, recent_page INTEGER NOT NULL DEFAULT 0, checked_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(scope,epoch,fid))",
+  "CREATE TABLE IF NOT EXISTS "+S+" (scope TEXT PRIMARY KEY, epoch INTEGER NOT NULL DEFAULT 1, pages INTEGER NOT NULL DEFAULT 0, done INTEGER NOT NULL DEFAULT 0, day TEXT NOT NULL DEFAULT '', day_pages INTEGER NOT NULL DEFAULT 0, lease TEXT NOT NULL DEFAULT '', lease_until INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '', completed_at INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 0, recent_pages INTEGER NOT NULL DEFAULT 0, recent_at INTEGER NOT NULL DEFAULT 0, last_full_pages INTEGER NOT NULL DEFAULT 0, last_full_dirs INTEGER NOT NULL DEFAULT 0)",
+  "CREATE TABLE IF NOT EXISTS "+Q+" (scope TEXT NOT NULL, epoch INTEGER NOT NULL, fid TEXT NOT NULL, path TEXT NOT NULL, depth INTEGER NOT NULL, page INTEGER NOT NULL DEFAULT 0, done INTEGER NOT NULL DEFAULT 0, next_check INTEGER NOT NULL DEFAULT 0, recent_page INTEGER NOT NULL DEFAULT 0, checked_at INTEGER NOT NULL DEFAULT 0, recent_due INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(scope,epoch,fid))",
   "CREATE INDEX IF NOT EXISTS private_gallery_queue_next ON "+Q+"(scope,epoch,done,depth,fid)",
   "CREATE TABLE IF NOT EXISTS "+I+" (scope TEXT NOT NULL, epoch INTEGER NOT NULL, fid TEXT NOT NULL, full_path TEXT NOT NULL, folder TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL, day TEXT NOT NULL, date_source TEXT NOT NULL, size INTEGER NOT NULL, tag TEXT NOT NULL, thumb_enc TEXT NOT NULL, shuffle INTEGER NOT NULL, source_updated TEXT NOT NULL DEFAULT '', thumb_checked INTEGER NOT NULL DEFAULT 0, duration_seconds REAL NOT NULL DEFAULT 0, PRIMARY KEY(scope,fid))",
   "CREATE INDEX IF NOT EXISTS private_gallery_date ON "+I+"(scope,epoch,day DESC,fid)",
@@ -59,6 +63,22 @@ export function galleryLiveLookupSql(n:number){
   return "WITH requested(fid,folder,mov,day) AS (VALUES "+valuesSql(n,4)+") SELECT r.fid FROM requested r WHERE (SELECT COUNT(*) FROM (SELECT 1 FROM "+I+" AS v INDEXED BY private_gallery_live_mov WHERE v.scope=? AND v.folder=r.folder AND v.kind='video' AND v.name COLLATE NOCASE=r.mov AND v.day=r.day AND +v.epoch>=? AND v.size>0 AND v.size<=104857600 LIMIT 2))=1"
 }
 export const galleryTaskCas="EXISTS (SELECT 1 FROM "+Q+" WHERE scope=? AND epoch=? AND fid=? AND path=? AND done=? AND page=? AND recent_page=? AND next_check=?)"
+// Keep full pagination and incremental checks independent. The newest visible
+// 64 media are read through the existing stream index, not a full items scan.
+// An incremental page in progress continues first; otherwise recent media
+// folders, root, newly discovered folders, then oldest checked folders.
+export const galleryRecentTaskSql="WITH hot AS (SELECT DISTINCT folder FROM (SELECT folder FROM "+I+" INDEXED BY private_gallery_stream WHERE scope=? AND +epoch>=? ORDER BY day DESC,fid ASC LIMIT 64)), candidates AS (SELECT q.*,CASE WHEN q.path IN (SELECT folder FROM hot) THEN 0 WHEN q.fid='0' THEN 1 WHEN q.recent_due<0 THEN 2 ELSE 3 END AS priority FROM "+Q+" q WHERE q.scope=? AND q.epoch=?) SELECT * FROM candidates WHERE recent_due<=? OR (?=1 AND priority<=1 AND recent_page=0 AND checked_at>0 AND checked_at<=? AND recent_due>?) ORDER BY CASE WHEN recent_page>0 THEN 0 ELSE 1 END,priority,checked_at,depth,fid LIMIT 1"
+export const galleryFullTaskSql="SELECT * FROM "+Q+" WHERE scope=? AND epoch=? AND done=0 AND next_check<=? ORDER BY depth,fid LIMIT 1"
+export const galleryLaneTaskCas=galleryTaskCas.slice(0,-1)+" AND recent_due=? AND checked_at=?)"
+const unfinished="EXISTS (SELECT 1 FROM "+Q+" q WHERE q.scope="+S+".scope AND q.epoch="+S+".epoch AND q.done=0)"
+// Receipt is committed in the SAME guarded batch as the last full queue page.
+// Only this path can set done or record completion; a recent scan cannot.
+export const galleryCompleteFullSql="UPDATE "+S+" SET pages=pages+1,done=CASE WHEN "+unfinished+" THEN 0 ELSE 1 END,completed_at=CASE WHEN "+unfinished+" THEN completed_at ELSE ? END,last_full_pages=CASE WHEN "+unfinished+" THEN last_full_pages ELSE pages+1 END,last_full_dirs=CASE WHEN "+unfinished+" THEN last_full_dirs ELSE (SELECT COUNT(*) FROM "+Q+" q WHERE q.scope="+S+".scope AND q.epoch="+S+".epoch) END,lease='',lease_until=0,error='' WHERE scope=? AND lease=?"
+export const galleryProgressSql="SELECT COUNT(*) AS directories,COALESCE(SUM(CASE WHEN done=1 THEN 1 ELSE 0 END),0) AS directories_done,COALESCE(SUM(CASE WHEN checked_at>0 THEN 1 ELSE 0 END),0) AS recent_checked FROM "+Q+" WHERE scope=? AND epoch=?"
+export function galleryPrefersRecent(scheduledTime:number){return new Date(scheduledTime).getUTCMinutes()%15===0}
+export function galleryLaneBudget(recent:boolean){return recent?DAILY_WRITE_BUDGET:FULL_WRITE_LIMIT}
+export const galleryNeedsFullSql="SELECT 1 FROM "+S+" WHERE done=0 OR (done=1 AND completed_at<=?) LIMIT 1"
+
 
 
 // The ordinary list API lets admins ignore password/read_users; the discovery index
@@ -125,13 +145,23 @@ async function ensure(g:GalleryCtx) {
     ])
     state=await getState(g)
   }
+  // Non-destructive online migration. Q first, S last; if interrupted,
+  // missing state columns cause the next tick to resume the migration.
+  if(stateLaneColumns.some(col=>state?.[col.split(" ")[0]]===undefined)){
+    const additions:[string,string[]][]=[[Q,["recent_due INTEGER NOT NULL DEFAULT 0"]],[S,stateLaneColumns]]
+    for(const [table,cols] of additions){
+      const existing=new Set((await rows(g.db,"PRAGMA table_info("+table+")")).map(x=>x.name))
+      for(const col of cols)if(!existing.has(col.split(" ")[0]))try{await g.db.prepare("ALTER TABLE "+table+" ADD COLUMN "+col).run()}catch(e:any){if(!/duplicate column/i.test(String(e?.message||e)))throw e}
+    }
+    state=await getState(g)
+  }
   if(state&&!state.done&&Number(state.pages)===0&&!(await first(g.db,"SELECT 1 FROM "+Q+" WHERE scope=? AND epoch=? AND fid='0'",g.scope,state.epoch)))await query(g.db,"INSERT OR IGNORE INTO "+Q+"(scope,epoch,fid,path,depth) VALUES(?,?,'0',?,0)",g.scope,state.epoch,GALLERY_ROOT).run()
   return state
 }
 function publicState(s:any) {
   const used=Number(s.budget_writes??(s.day===utcDay()?Number(s.day_pages)*650:0))
   const remaining=Math.max(0,Math.floor((DAILY_WRITE_BUDGET-used)/PAGE_WRITE_RESERVE))
-  return {pages:Number(s.pages),done:!!s.done,remaining_today:remaining,estimated_writes:used,write_budget:DAILY_WRITE_BUDGET,limited:remaining===0,error:String(s.error||""),completed_at:Number(s.completed_at||0),refresh_due:!!s.done&&remaining>0&&Date.now()-Number(s.completed_at||0)>=AUTO_REFRESH_MS,epoch:Number(s.epoch),revision:Number(s.revision||0),syncing:Number(s.epoch)>1&&!s.done}
+  return {pages:Number(s.pages),done:!!s.done,remaining_today:remaining,estimated_writes:used,write_budget:DAILY_WRITE_BUDGET,limited:remaining===0,error:String(s.error||""),completed_at:Number(s.completed_at||0),recent_at:Number(s.recent_at||0),recent_pages:Number(s.recent_pages||0),last_full_epoch:Number(s.completed_at||0)>0?(s.done?Number(s.epoch):Number(s.epoch)-1):0,last_full_pages:Number(s.last_full_pages||0),last_full_dirs:Number(s.last_full_dirs||0),full_budget:FULL_WRITE_LIMIT,full_limited:used>FULL_WRITE_LIMIT-PAGE_WRITE_RESERVE,refresh_due:!!s.done&&remaining>0&&Date.now()-Number(s.completed_at||0)>=AUTO_REFRESH_MS,epoch:Number(s.epoch),revision:Number(s.revision||0),syncing:Number(s.epoch)>1&&!s.done}
 }
 galleryMemoryRouter.use("*",async(c,next)=>{c.header("Cache-Control","no-store, private");c.header("Referrer-Policy","no-referrer");await next()})
 // D1 single-writer lease is acquired before the network call. Every mutation is guarded
@@ -147,8 +177,8 @@ function bulk(db:any,table:string,cols:string[],values:any[][],tail:string,scope
   }
   return out
 }
-// Full scan is resumable. Between complete reconciliations we visit only due
-// folders, newest first, and stop pagination at a page with no changes.
+// Full scan is resumable. Independently, even during the FIRST full pass,
+// visit due folders newest first and stop at a page with no changes.
 // A periodic complete pass is the correctness fallback for stale timestamps,
 // deletions, moves and changes that did not propagate to ancestor folders.
 async function beginFull(g:GalleryCtx,s:any) {
@@ -159,20 +189,30 @@ async function beginFull(g:GalleryCtx,s:any) {
   ])
   return await getState(g)
 }
-async function scanStep(g:GalleryCtx,force=false) {
+async function scanStep(g:GalleryCtx,preferRecent=false,manual=false) {
   let s=await ensure(g)
   if(publicState(s).limited)return {...publicState(s),worked:false}
-  if(publicState(s).refresh_due)s=await beginFull(g,s)
-  const recent=!!s.done,now=Date.now(),day=utcDay(),lease=crypto.randomUUID()
+  const now=Date.now(),day=utcDay(),lease=crypto.randomUUID()
   if(s.lease&&Number(s.lease_until)>now)return {...publicState(s),worked:false,busy:true}
-  const task=recent
-    ?await first(g.db,"SELECT * FROM "+Q+" WHERE scope=? AND epoch=? AND done=1 AND (next_check<=? OR ?=1) ORDER BY CASE WHEN recent_page>0 THEN 0 ELSE 1 END,next_check,depth,fid LIMIT 1",g.scope,s.epoch,now,force?1:0)
-    :await first(g.db,"SELECT * FROM "+Q+" WHERE scope=? AND epoch=? AND done=0 AND next_check<=? ORDER BY depth,fid LIMIT 1",g.scope,s.epoch,now)
+  // Start the next complete reconciliation only on a full-work slot.
+  if(publicState(s).refresh_due&&!preferRecent&&Number(s.budget_writes||0)<=FULL_WRITE_LIMIT-PAGE_WRITE_RESERVE)s=await beginFull(g,s)
+  if(s.lease&&Number(s.lease_until)>now)return {...publicState(s),worked:false,busy:true}
+  const fullAllowed=!s.done&&Number(s.budget_writes||0)<=FULL_WRITE_LIMIT-PAGE_WRITE_RESERVE
+  const manualFull=manual&&!preferRecent
+  if(manualFull&&!fullAllowed)return {...publicState(s),worked:false}
+  let recent=!!s.done||preferRecent||!fullAllowed||(!manualFull&&!Number(s.recent_at||0))
+  const recentTask=()=>first(g.db,galleryRecentTaskSql,g.scope,visibleEpoch(s),g.scope,s.epoch,now,manual&&preferRecent?1:0,now-5*60000,now+30*60000)
+  const fullTask=()=>first(g.db,galleryFullTaskSql,g.scope,s.epoch,now)
+  let task=recent?await recentTask():await fullTask()
+  // Keep both lanes making progress; an explicit recent refresh never advances
+  // the historical cursor instead. A capped full lane may still do recent work.
+  if(!task&&recent&&fullAllowed&&!(manual&&preferRecent)){recent=false;task=await fullTask()}
+  if(!task&&!recent&&!manualFull){recent=true;task=await recentTask()}
   if(!task)return {...publicState(s),worked:false}
   // Atomic global budget and per-scope lease: changing mount/owner cannot reset the cap.
   const claims=await g.db.batch([
     query(g.db,"INSERT OR IGNORE INTO "+B+"(day,pages,write_units) SELECT ?,COALESCE(SUM(day_pages),0),650*COALESCE(SUM(day_pages),0) FROM "+S+" WHERE day=?",day,day),
-    query(g.db,"UPDATE "+S+" SET lease=?,lease_until=?,day_pages=CASE WHEN day=? THEN day_pages+1 ELSE 1 END,day=?,error='' WHERE scope=? AND epoch=? AND done=? AND (lease='' OR lease_until<?) AND (SELECT write_units FROM "+B+" WHERE day=?)<=? AND "+galleryTaskCas,lease,now+LEASE_MS,day,day,g.scope,s.epoch,recent?1:0,now,day,DAILY_WRITE_BUDGET-PAGE_WRITE_RESERVE,g.scope,s.epoch,task.fid,task.path,Number(task.done),Number(task.page),Number(task.recent_page),Number(task.next_check)),
+    query(g.db,"UPDATE "+S+" SET lease=?,lease_until=?,day_pages=CASE WHEN day=? THEN day_pages+1 ELSE 1 END,day=?,error='' WHERE scope=? AND epoch=? AND done=? AND (lease='' OR lease_until<?) AND (SELECT write_units FROM "+B+" WHERE day=?)<=? AND "+galleryLaneTaskCas,lease,now+LEASE_MS,day,day,g.scope,s.epoch,Number(s.done),now,day,galleryLaneBudget(recent)-PAGE_WRITE_RESERVE,g.scope,s.epoch,task.fid,task.path,Number(task.done),Number(task.page),Number(task.recent_page),Number(task.next_check),Number(task.recent_due),Number(task.checked_at)),
     query(g.db,"UPDATE "+B+" SET pages=pages+1,write_units=write_units+? WHERE day=? AND "+guard,PAGE_WRITE_RESERVE,day,g.scope,lease)
   ])
   if(!claims[1]?.meta?.changes){
@@ -212,24 +252,24 @@ async function scanStep(g:GalleryCtx,force=false) {
       const ids=dirs.map(x=>String(x[2]))
       for(let i=0;i<ids.length;i+=90){const part=ids.slice(i,i+90);const known=await rows(g.db,"SELECT fid,path FROM "+Q+" WHERE scope=? AND epoch=? AND fid IN ("+part.map(()=>"?").join(",")+")",g.scope,s.epoch,...part);newFolders+=part.length-known.length;const map=new Map(known.map(x=>[x.fid,x.path]));newFolders+=dirs.filter(x=>part.includes(String(x[2]))&&map.has(x[2])&&map.get(x[2])!==x[3]).length}
     }
-    for(const v of found){if(v?.dir&&Number(task.depth)<24)children.push(recent?[...v.dir,1,0]:v.dir);if(v?.media){media.push(v.media);if(v.changed)changes++}if(v?.same&&v.epoch!==Number(s.epoch)){unchanged.push(v.same);if(recent)changes++}}
+    for(const v of found){if(v?.dir&&Number(task.depth)<24)children.push(recent?[...v.dir,s.done?1:0,-1]:v.dir);if(v?.media){media.push(v.media);if(v.changed)changes++}if(v?.same&&v.epoch!==Number(s.epoch)){unchanged.push(v.same);if(recent)changes++}}
     // A recent first page with no changed items is the stopping boundary, not
     // proof of completeness: the weekly full pass still checks older pages.
     const finished=result.done||(recent&&changes===0&&newFolders===0)
-    const due=now+(task.fid==="0"?6*HOUR:changes||newFolders?6*HOUR:72*HOUR)
+    const due=now+(Number(task.priority)===0?2*HOUR:task.fid==="0"?6*HOUR:changes||newFolders?6*HOUR:72*HOUR)
     const batch=[
-      ...bulk(g.db,Q,recent?["scope","epoch","fid","path","depth","done","next_check"]:["scope","epoch","fid","path","depth"],children,recent?"ON CONFLICT(scope,epoch,fid) DO UPDATE SET path=excluded.path,depth=excluded.depth,next_check=0,recent_page=0 WHERE "+Q+".path<>excluded.path":"ON CONFLICT(scope,epoch,fid) DO NOTHING",g.scope,lease),
+      ...bulk(g.db,Q,recent?["scope","epoch","fid","path","depth","done","recent_due"]:["scope","epoch","fid","path","depth"],children,"ON CONFLICT(scope,epoch,fid) DO UPDATE SET path=excluded.path,depth=excluded.depth,page=0,done="+(s.done?1:0)+",next_check=0,recent_page=0,recent_due=-1,checked_at=0 WHERE "+Q+".path<>excluded.path",g.scope,lease),
       ...bulk(g.db,I,["scope","epoch","fid","full_path","folder","name","kind","day","date_source","size","tag","thumb_enc","shuffle","source_updated","thumb_checked","duration_seconds"],media,"ON CONFLICT(scope,fid) DO UPDATE SET epoch=excluded.epoch,full_path=excluded.full_path,folder=excluded.folder,name=excluded.name,kind=excluded.kind,day=excluded.day,date_source=excluded.date_source,size=excluded.size,tag=excluded.tag,thumb_enc=CASE WHEN excluded.thumb_enc='' AND "+I+".full_path=excluded.full_path THEN "+I+".thumb_enc ELSE excluded.thumb_enc END,shuffle=excluded.shuffle,source_updated=excluded.source_updated,thumb_checked=excluded.thumb_checked,duration_seconds=excluded.duration_seconds",g.scope,lease),
     ]
     // Full reconciliation needs only a seen-generation marker for unchanged
     // files; incremental scans do not write those media records at all.
     for(let i=0;i<unchanged.length;i+=85){const ids=unchanged.slice(i,i+85);batch.push(query(g.db,"UPDATE "+I+" SET epoch=? WHERE scope=? AND fid IN ("+ids.map(()=>"?").join(",")+") AND "+guard,s.epoch,g.scope,...ids,g.scope,lease))}
     if(recent){
-      batch.push(query(g.db,"UPDATE "+Q+" SET recent_page=?,next_check=?,checked_at=? WHERE scope=? AND epoch=? AND fid=? AND "+guard,finished?0:page+1,finished?due:0,finished?now:Number(task.checked_at||0),g.scope,s.epoch,task.fid,g.scope,lease))
-      batch.push(query(g.db,"UPDATE "+S+" SET revision=revision+?,lease='',lease_until=0,error='' WHERE scope=? AND lease=?",media.length||unchanged.length||newFolders?1:0,g.scope,lease))
+      batch.push(query(g.db,"UPDATE "+Q+" SET recent_page=?,recent_due=?,checked_at=? WHERE scope=? AND epoch=? AND fid=? AND "+guard,finished?0:page+1,finished?due:0,finished?now:Number(task.checked_at||0),g.scope,s.epoch,task.fid,g.scope,lease))
+      batch.push(query(g.db,"UPDATE "+S+" SET revision=revision+?,recent_pages=recent_pages+1,recent_at=?,lease='',lease_until=0,error='' WHERE scope=? AND lease=?",media.length||unchanged.length||newFolders?1:0,now,g.scope,lease))
     }else{
       batch.push(query(g.db,"UPDATE "+Q+" SET page=?,done=?,next_check=? WHERE scope=? AND epoch=? AND fid=? AND "+guard,page+1,result.done?1:0,0,g.scope,s.epoch,task.fid,g.scope,lease))
-      batch.push(query(g.db,"UPDATE "+S+" SET pages=pages+1,done=CASE WHEN EXISTS(SELECT 1 FROM "+Q+" WHERE scope=? AND epoch=? AND done=0) THEN 0 ELSE 1 END,completed_at=CASE WHEN EXISTS(SELECT 1 FROM "+Q+" WHERE scope=? AND epoch=? AND done=0) THEN completed_at ELSE ? END,lease='',lease_until=0,error='' WHERE scope=? AND lease=?",g.scope,s.epoch,g.scope,s.epoch,now,g.scope,lease))
+      batch.push(query(g.db,galleryCompleteFullSql,now,g.scope,lease))
     }
     const results=await g.db.batch(batch)
     const metrics=[...claims,...results].map((r:any)=>r?.meta?.rows_written)
@@ -247,7 +287,7 @@ async function scanStep(g:GalleryCtx,force=false) {
     const code=galleryErrorCode(e)
     const retryAt=code==="DB_LIMIT"?Date.parse(day+"T00:00:00Z")+24*HOUR+5*60000:Date.now()+(recent?30:5)*60000
     await g.db.batch([
-      query(g.db,"UPDATE "+Q+" SET next_check=? WHERE scope=? AND epoch=? AND fid=? AND "+guard,retryAt,g.scope,s.epoch,task.fid,g.scope,lease),
+      query(g.db,"UPDATE "+Q+" SET "+(recent?"recent_due":"next_check")+"=? WHERE scope=? AND epoch=? AND fid=? AND "+guard,retryAt,g.scope,s.epoch,task.fid,g.scope,lease),
       query(g.db,"UPDATE "+S+" SET lease='',lease_until=0,error=? WHERE scope=? AND lease=?",code,g.scope,lease)
     ]).catch(()=>{})
     console.warn("[GalleryScan] "+code)
@@ -256,26 +296,27 @@ async function scanStep(g:GalleryCtx,force=false) {
 }
 galleryMemoryRouter.post("/step",async(c)=>{
   const g=await context(c);if(!g)return fail(c,"此相册索引仅支持已授权的私人夸克 TV 根目录。",403)
-  try{return ok(c,await scanStep(g,true))}catch(e){return galleryFailure(c,e,"索引暂时中断，进度已保留。")}
+  const body=await c.req.json().catch(()=>({}))
+  try{return ok(c,await scanStep(g,body.mode!=="full",true))}catch(e){return galleryFailure(c,e,"索引暂时中断，进度已保留。")}
 })
 galleryMemoryRouter.post("/rescan",async(c)=>{
   const g=await context(c);if(!g)return fail(c,"无权操作相册索引。",403)
-  const s=await ensure(g)
-  // A manual refresh triggers one incremental page, not a destructive rescan.
-  try{return ok(c,s.done?await scanStep(g,true):publicState(s))}catch(e){return galleryFailure(c,e,"同步暂时中断，下次继续。")}
+  // A manual refresh triggers one incremental page even during the first
+  // scan, without resetting the current generation or historical cursor.
+  try{return ok(c,await scanStep(g,true,true))}catch(e){return galleryFailure(c,e,"同步暂时中断，下次继续。")}
 })
 // The cron handler never accepts an HTTP credential or user-selected path.
 // Only the existing root administrator of this private installation is eligible.
 export function shouldRunGalleryCron(scheduledTime:number,fullScan:boolean){
   const t=new Date(scheduledTime),h=t.getUTCHours(),m=t.getUTCMinutes()
-  return h>=1&&h<=16&&m%5===0&&(m%30===0||fullScan)
+  return h>=1&&h<=16&&m%5===0&&(galleryPrefersRecent(scheduledTime)||fullScan)
 }
 export async function runGalleryCron(env:any,scheduledTime:number) {
   if(!shouldRunGalleryCron(scheduledTime,true)||!env?.DB)return
-  const regular=new Date(scheduledTime).getUTCMinutes()%30===0
-  if(!regular){
+  const regular=new Date(scheduledTime).getUTCMinutes()%30===0,recentSlot=galleryPrefersRecent(scheduledTime)
+  if(!recentSlot){
     try{
-      if(!(await first(env.DB,"SELECT 1 FROM "+S+" WHERE done=0 LIMIT 1")))return
+      if(!(await first(env.DB,galleryNeedsFullSql,Date.now()-AUTO_REFRESH_MS)))return
       const b=await first(env.DB,"SELECT write_units FROM "+B+" WHERE day=?",utcDay())
       if(Number(b?.write_units||0)>DAILY_WRITE_BUDGET-PAGE_WRITE_RESERVE)return
     }catch(e){if(missingTable(e))return;throw e}
@@ -299,9 +340,9 @@ export async function runGalleryCron(env:any,scheduledTime:number) {
     }catch{console.warn("[GalleryIdentity] PIN_RETRY")}
   }
   // Do not accelerate an unrelated stale scope's unfinished generation.
-  if(!regular){const state=await getState(g);if(!state||state.done||publicState(state).limited)return}
-  const result=await scanStep(g)
-  if(result.worked)console.log("[GalleryCron] indexed page",{pages:result.pages,found:result.found||0,done:result.done})
+  if(!recentSlot){const state=await getState(g);if(!state||publicState(state).limited||(state.done&&!publicState(state).refresh_due))return}
+  const result=await scanStep(g,recentSlot)
+  if(result.worked)console.log("[GalleryCron] indexed page",{lane:result.recent?"recent":"full",pages:result.pages,recent_pages:result.recent_pages,found:result.found||0,done:result.done})
   // Stats are generated only by scheduled work, never by a page view.
   if(regular){const state=await getState(g);if(state)await refreshGalleryStats(g,state)}
 }
@@ -381,12 +422,13 @@ galleryMemoryRouter.get("/feed",async(c)=>{
     const year=Number(day.slice(0,4)),ann=[1,2,3,4,5].map(i=>String(year-i)+day.slice(4))
     const minEpoch=visibleEpoch(s)
     const groupCols="fid,folder,day,kind,tag,shuffle,CASE WHEN thumb_enc<>'' THEN '1' ELSE '' END AS thumb_enc"
-    const [recent,after,before,anniversaryParts,snapshot]=await Promise.all([
+    const [recent,after,before,anniversaryParts,snapshot,progress]=await Promise.all([
       rows(g.db,galleryRecentSql(groupCols),g.scope,minEpoch),
       sampleShuffle(g,s,groupCols,pivot,true,112),
       sampleShuffle(g,s,groupCols,pivot,false,64),
       Promise.all(ann.map(day=>rows(g.db,"SELECT "+groupCols+" FROM "+I+" INDEXED BY private_gallery_stream WHERE scope=? AND day=? AND +epoch>=? ORDER BY fid ASC LIMIT 32",g.scope,day,minEpoch))),
-      readGalleryStats(g)
+      readGalleryStats(g),
+      first(g.db,galleryProgressSql,g.scope,s.epoch)
     ])
     const anniversary=anniversaryParts.flat().slice(0,32)
     const statsRevision=snapshot?g.scope.slice(0,16)+":"+snapshot.signature:""
@@ -398,7 +440,7 @@ galleryMemoryRouter.get("/feed",async(c)=>{
     const covers=coverIds.length?await rowsByFids(g,minEpoch,coverIds):[]
     const coverMap=new Map((await serialize(c,g,covers,minEpoch)).map(f=>[f.id,f]))
     const cards=groups.map(group=>({id:group.id,title:group.title,subtitle:group.subtitle,count:group.items.length,ids:group.items.map(f=>f.fid),cover:coverMap.get(group.items[0].fid)||null}))
-    return ok(c,{...publicState(s),stats_revision:statsRevision,stats_ready:!!snapshot,total:months?months.reduce((n,m)=>n+Number(m.n||0),0):null,tagged:months?months.reduce((n,m)=>n+Number(m.tagged||0),0):null,months:months?months.map(m=>({month:m.month,kind:m.kind,count:Number(m.n)})):null,cards})
+    return ok(c,{...publicState(s),directories:Number(progress?.directories||0),directories_done:Number(progress?.directories_done||0),recent_checked:Number(progress?.recent_checked||0),latest_day:recent[0]?.day||"",stats_revision:statsRevision,stats_ready:!!snapshot,total:months?months.reduce((n,m)=>n+Number(m.n||0),0):null,tagged:months?months.reduce((n,m)=>n+Number(m.tagged||0),0):null,months:months?months.map(m=>({month:m.month,kind:m.kind,count:Number(m.n)})):null,cards})
   }catch(e){return galleryFailure(c,e,"暂时无法读取相册索引，请稍后重试。")}
 })
 galleryMemoryRouter.post("/memory-items",async(c)=>{

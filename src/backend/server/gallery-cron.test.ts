@@ -1,14 +1,18 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { DatabaseSync } from "node:sqlite"
-import { GALLERY_CRON, shouldRunGalleryCron, galleryFidLookupSql, galleryLiveLookupSql, galleryRecentSql, galleryTaskCas, galleryStatsRefreshSql } from "./gallery-memory"
+import { GALLERY_CRON, shouldRunGalleryCron, galleryFidLookupSql, galleryLiveLookupSql, galleryRecentSql, galleryTaskCas, galleryStatsRefreshSql, galleryRecentTaskSql, galleryFullTaskSql, galleryLaneTaskCas, galleryCompleteFullSql, galleryProgressSql, galleryPrefersRecent, galleryLaneBudget, galleryNeedsFullSql } from "./gallery-memory"
 
-test("cron runs every five minutes for incomplete generations, half hourly otherwise",()=>{
+test("cron interleaves incremental slots every 15 minutes and historical slots every five minutes",()=>{
   const at=(h:number,m:number)=>Date.UTC(2026,10,25,h,m)
   assert.equal(GALLERY_CRON,"*/5 1-16 * * *")
   for(const h of [1,5,16]){
     assert.equal(shouldRunGalleryCron(at(h,0),false),true)
     assert.equal(shouldRunGalleryCron(at(h,30),false),true)
+    assert.equal(shouldRunGalleryCron(at(h,15),false),true)
+    assert.equal(shouldRunGalleryCron(at(h,45),false),true)
+    for(const m of [0,15,30,45])assert.equal(galleryPrefersRecent(at(h,m)),true)
+    for(const m of [5,10,20,25,35,40,50,55])assert.equal(galleryPrefersRecent(at(h,m)),false)
     assert.equal(shouldRunGalleryCron(at(h,5),false),false)
     assert.equal(shouldRunGalleryCron(at(h,5),true),true)
     assert.equal(shouldRunGalleryCron(at(h,1),true),false)
@@ -73,5 +77,71 @@ test("stale queue cursor cannot acquire a released lease or advance a page twice
     db.exec("UPDATE private_gallery_queue SET page=1 WHERE scope='s'; UPDATE private_gallery_state SET lease='',lease_until=0 WHERE scope='s'")
     assert.equal(take("stale",0),0)
     assert.equal(take("next",1),1)
+  }finally{db.close()}
+})
+
+
+test("recent lane can revisit completed and incomplete directories without advancing full cursor",()=>{
+  const db=new DatabaseSync(":memory:")
+  try{
+    db.exec("CREATE TABLE private_gallery_queue(scope TEXT,epoch INTEGER,fid TEXT,path TEXT,depth INTEGER,page INTEGER,done INTEGER,next_check INTEGER,recent_page INTEGER,checked_at INTEGER,recent_due INTEGER,PRIMARY KEY(scope,epoch,fid)); CREATE TABLE private_gallery_items(scope TEXT,epoch INTEGER,fid TEXT,folder TEXT,day TEXT,PRIMARY KEY(scope,fid)); CREATE INDEX private_gallery_stream ON private_gallery_items(scope,day DESC,fid);")
+    const add=db.prepare("INSERT INTO private_gallery_queue VALUES('s',1,?,?,?,?,?,?,?,?,?)")
+    add.run("0","/root",0,1,1,0,0,0,0)
+    add.run("hot","/root/hot",2,60,1,0,0,0,0)
+    add.run("cold","/root/cold",5,0,0,0,0,0,0)
+    add.run("new","/root/new",3,0,0,0,0,0,-1)
+    add.run("backoff","/root/backoff",1,0,0,999999,0,0,999999)
+    db.exec("INSERT INTO private_gallery_items VALUES('s',1,'a','/root/hot','2026-11-24')")
+    const now=10000,latest=()=>db.prepare(galleryRecentTaskSql).get("s",1,"s",1,now,0,now-300000,now+1800000)!,full=()=>db.prepare(galleryFullTaskSql).get("s",1,now)!
+    assert.equal(latest().fid,"hot")
+    assert.equal(full().fid,"new")
+    const plan=db.prepare("EXPLAIN QUERY PLAN "+galleryRecentTaskSql).all("s",1,"s",1,now,0,now-300000,now+1800000).map(x=>String(x.detail)).join("\n")
+    assert.match(plan,/private_gallery_stream/)
+    db.exec("UPDATE private_gallery_queue SET recent_page=1 WHERE fid='hot'")
+    assert.equal(latest().fid,"hot");assert.equal(latest().page,60)
+    db.exec("UPDATE private_gallery_queue SET recent_page=0,checked_at=10000,recent_due=999999 WHERE fid='hot'")
+    assert.equal(latest().fid,"0")
+    db.exec("UPDATE private_gallery_queue SET checked_at=10000,recent_due=999999 WHERE fid='0'")
+    assert.equal(latest().fid,"new")
+    db.exec("UPDATE private_gallery_queue SET recent_due=999999 WHERE fid='new'")
+    assert.equal(latest().fid,"cold")
+    assert.equal(full().fid,"new")
+    // A stale incremental claim cannot win if another lane advanced a cursor.
+    db.exec("CREATE TABLE state(lease TEXT);INSERT INTO state VALUES('')")
+    const claim=db.prepare("UPDATE state SET lease='l' WHERE "+galleryLaneTaskCas)
+    assert.equal(claim.run("s",1,"hot","/root/hot",1,60,0,0,0,0).changes,0)
+    assert.equal(claim.run("s",1,"hot","/root/hot",1,60,0,0,999999,10000).changes,1)
+    assert.equal(galleryLaneBudget(true),40000);assert.equal(galleryLaneBudget(false),36000)
+  }finally{db.close()}
+})
+
+test("full receipt is not written until every discovered directory has completed",()=>{
+  const db=new DatabaseSync(":memory:")
+  try{
+    db.exec("CREATE TABLE private_gallery_state(scope TEXT,epoch INTEGER,pages INTEGER,done INTEGER,completed_at INTEGER,last_full_pages INTEGER,last_full_dirs INTEGER,lease TEXT,lease_until INTEGER,error TEXT); CREATE TABLE private_gallery_queue(scope TEXT,epoch INTEGER,fid TEXT,done INTEGER,checked_at INTEGER); INSERT INTO private_gallery_state VALUES('s',1,843,0,0,0,0,'one',100,''); INSERT INTO private_gallery_queue VALUES('s',1,'root',1,100),('s',1,'new',0,0);")
+    const finish=db.prepare(galleryCompleteFullSql),state=()=>db.prepare("SELECT * FROM private_gallery_state").get()!
+    assert.equal(finish.run(1000,"s","one").changes,1)
+    assert.equal(state().done,0);assert.equal(state().pages,844);assert.equal(state().completed_at,0);assert.equal(state().last_full_pages,0)
+    assert.equal(finish.run(2000,"s","one").changes,0)
+    db.exec("UPDATE private_gallery_state SET lease='two'; UPDATE private_gallery_queue SET done=1 WHERE fid='new';")
+    assert.equal(finish.run(2000,"s","two").changes,1)
+    assert.equal(state().done,1);assert.equal(state().completed_at,2000);assert.equal(state().last_full_pages,845);assert.equal(state().last_full_dirs,2)
+    const p=db.prepare(galleryProgressSql).get("s",1)!
+    assert.equal(p.directories,2);assert.equal(p.directories_done,2);assert.equal(p.recent_checked,1)
+    db.exec("UPDATE private_gallery_state SET epoch=2,done=0,pages=0,lease='three';INSERT INTO private_gallery_queue VALUES('s',2,'root',0,0)")
+    finish.run(3000,"s","three")
+    assert.equal(state().completed_at,2000);assert.equal(state().last_full_pages,845);assert.equal(state().last_full_dirs,2)
+  }finally{db.close()}
+})
+
+test("weekly full reconciliation can start on a non-recent slot after a completed pass",()=>{
+  const db=new DatabaseSync(":memory:")
+  try{
+    db.exec("CREATE TABLE private_gallery_state(done INTEGER,completed_at INTEGER);INSERT INTO private_gallery_state VALUES(1,2000)")
+    const need=db.prepare(galleryNeedsFullSql)
+    assert.equal(need.get(1999),undefined)
+    assert.ok(need.get(2000))
+    db.exec("UPDATE private_gallery_state SET done=0")
+    assert.ok(need.get(0))
   }finally{db.close()}
 })

@@ -431,3 +431,52 @@ test("sync menu distinguishes latest upload refresh, historical progress and ful
  assert.match(galleryJs,/s\.latest_day/)
  assert.doesNotThrow(()=>new Script(galleryJs))
 })
+
+
+test("directory paints its first page before later upstream pages finish",async()=>{
+ const a=galleryJs.indexOf("async function load("),b=galleryJs.indexOf("const collator=",a)
+ assert.ok(a>=0&&b>a)
+ const loadSource=galleryJs.slice(a,b)
+ let finishPage:((v:any)=>void)|null=null
+ const renders:any[]=[],calls:any[]=[],cache=new Map()
+ const api=async (_endpoint:string,body:any)=>{
+  calls.push(body.page)
+  if(body.page===1)return {total:4,content:[{name:"one"},{name:"two"}]}
+  return new Promise(resolve=>{finishPage=resolve})
+ }
+ const make=new Function("api","renders","cache",`
+  const elements=new Proxy({search:{value:""}},{get(t,k){return t[k]||(t[k]={hidden:false,textContent:""})}})
+  const $=id=>elements[id],positions=new Map(),hints=new Map(),window={scrollTo(){}},performance={now:()=>0};
+  const requestAnimationFrame=fn=>fn(),schedule=()=>{},notice=()=>{},crumbs=()=>{},clearWindows=()=>{},rememberHints=()=>{};
+  const clean=p=>p;let generation=0,abort=null,path="",items=[],query="",lastTiming=null;
+  const render=()=>renders.push(items.map(x=>x.name));
+  ${loadSource}
+  return load
+ `)(api,renders,cache)
+ const job=make("/folder")
+ for(let n=0;n<12&&!finishPage;n++)await Promise.resolve()
+ assert.ok(finishPage,"page 2 should be requested")
+ assert.deepEqual(calls,[1,2])
+ assert.deepEqual(renders,[["one","two"]],"first two files must be visible before page 2 resolves")
+ finishPage!({content:[{name:"three"},{name:"four"}]})
+ await job
+ assert.deepEqual(renders,[["one","two"],["one","two","three","four"]])
+ assert.equal(cache.get("/folder")?.data?.content?.length,4)
+})
+
+test("directory keeps first page when later page fails and avoids partial-cache reuse",async()=>{
+ const a=galleryJs.indexOf("async function load("),b=galleryJs.indexOf("const collator=",a)
+ const renders:any[]=[],cache=new Map(),calls:any[]=[]
+ const api=async (_endpoint:string,body:any)=>{calls.push(body.page);if(body.page===1)return {total:4,content:[{name:"one"},{name:"two"}]};throw Error("upstream timeout")}
+ const make=new Function("api","renders","cache",`
+  const elements=new Proxy({search:{value:""}},{get(t,k){return t[k]||(t[k]={hidden:false,textContent:""})}})
+  const $=id=>elements[id],positions=new Map(),hints=new Map(),window={scrollTo(){}},performance={now:()=>0};
+  const requestAnimationFrame=fn=>fn(),schedule=()=>{},notice=()=>{},crumbs=()=>{},clearWindows=()=>{},rememberHints=()=>{};
+  const clean=p=>p;let generation=0,abort=null,path="",items=[],query="",lastTiming=null;
+  const render=()=>renders.push(items.map(x=>x.name));
+  ${galleryJs.slice(a,b)}
+  return load
+ `)(api,renders,cache)
+ await make("/folder")
+ assert.deepEqual(calls,[1,2]);assert.deepEqual(renders,[["one","two"],["one","two"]]);assert.equal(cache.has("/folder"),false)
+})

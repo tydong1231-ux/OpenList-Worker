@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { DatabaseSync } from "node:sqlite"
-import { GALLERY_CRON, shouldRunGalleryCron, galleryFidLookupSql, galleryLiveLookupSql, galleryRecentSql, galleryTaskCas, galleryStatsRefreshSql, galleryStatsMonthsSql, galleryRecentTaskSql, galleryFullTaskSql, galleryLaneTaskCas, galleryCompleteFullSql, galleryProgressSql, galleryPrefersRecent, galleryLaneBudget, galleryNeedsFullSql } from "./gallery-memory"
+import { GALLERY_CRON, shouldRunGalleryCron, galleryFidLookupSql, galleryLiveLookupSql, galleryRecentSql, galleryTaskCas, galleryStatsRefreshSql, galleryStatsMonthsSql, galleryRecentTaskSql, galleryRecentTaskArgs, galleryQueueIndexes, galleryFullTaskSql, galleryLaneTaskCas, galleryCompleteFullSql, galleryProgressSql, galleryPrefersRecent, galleryLaneBudget, galleryNeedsFullSql } from "./gallery-memory"
 
 test("cron interleaves incremental slots every 15 minutes and historical slots every five minutes",()=>{
   const at=(h:number,m:number)=>Date.UTC(2026,10,25,h,m)
@@ -92,6 +92,7 @@ test("recent lane can revisit completed and incomplete directories without advan
   const db=new DatabaseSync(":memory:")
   try{
     db.exec("CREATE TABLE private_gallery_queue(scope TEXT,epoch INTEGER,fid TEXT,path TEXT,depth INTEGER,page INTEGER,done INTEGER,next_check INTEGER,recent_page INTEGER,checked_at INTEGER,recent_due INTEGER,PRIMARY KEY(scope,epoch,fid)); CREATE TABLE private_gallery_items(scope TEXT,epoch INTEGER,fid TEXT,folder TEXT,day TEXT,PRIMARY KEY(scope,fid)); CREATE INDEX private_gallery_stream ON private_gallery_items(scope,day DESC,fid);")
+    for(const sql of galleryQueueIndexes)db.exec(sql)
     const add=db.prepare("INSERT INTO private_gallery_queue VALUES('s',1,?,?,?,?,?,?,?,?,?)")
     add.run("0","/root",0,1,1,0,0,0,0)
     add.run("hot","/root/hot",2,60,1,0,0,0,0)
@@ -99,10 +100,10 @@ test("recent lane can revisit completed and incomplete directories without advan
     add.run("new","/root/new",3,0,0,0,0,0,-1)
     add.run("backoff","/root/backoff",1,0,0,999999,0,0,999999)
     db.exec("INSERT INTO private_gallery_items VALUES('s',1,'a','/root/hot','2026-11-24')")
-    const now=10000,latest=()=>db.prepare(galleryRecentTaskSql).get("s",1,"s",1,now,0,now-300000,now+1800000)!,full=()=>db.prepare(galleryFullTaskSql).get("s",1,now)!
+    const now=10000,latest=()=>db.prepare(galleryRecentTaskSql).get(...galleryRecentTaskArgs("s",1,1,now,false))!,full=()=>db.prepare(galleryFullTaskSql).get("s",1,now)!
     assert.equal(latest().fid,"hot")
     assert.equal(full().fid,"new")
-    const plan=db.prepare("EXPLAIN QUERY PLAN "+galleryRecentTaskSql).all("s",1,"s",1,now,0,now-300000,now+1800000).map(x=>String(x.detail)).join("\n")
+    const plan=db.prepare("EXPLAIN QUERY PLAN "+galleryRecentTaskSql).all(...galleryRecentTaskArgs("s",1,1,now,false)).map(x=>String(x.detail)).join("\n")
     assert.match(plan,/private_gallery_stream/)
     db.exec("UPDATE private_gallery_queue SET recent_page=1 WHERE fid='hot'")
     assert.equal(latest().fid,"hot");assert.equal(latest().page,60)

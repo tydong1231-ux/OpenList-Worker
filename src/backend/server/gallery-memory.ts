@@ -35,11 +35,22 @@ const STATS_INTERVAL=2*HOUR, HEAVY_READ_BUDGET=500000
 const STATS_DIRTY_CAP=1024, STATS_MONTHS_MAX=48
 const appendDirty="stats_dirty=CASE WHEN length(stats_dirty)+length(?)>"+STATS_DIRTY_CAP+" THEN '*' ELSE stats_dirty||? END"
 const statsSchema="CREATE TABLE IF NOT EXISTS "+A+" (scope TEXT PRIMARY KEY, signature TEXT NOT NULL, updated_at INTEGER NOT NULL, payload TEXT NOT NULL)"
+// Recent-lane task selection walks these instead of the whole queue (audit P-3):
+// a queue row's folder by path (also the thumbnail parent lookup), rows in
+// last-checked order, and the few rows with an open incremental page or never
+// checked by the recent lane (partial: they cost nothing for other rows).
+export const galleryQueueIndexes=[
+  "CREATE INDEX IF NOT EXISTS private_gallery_queue_path ON "+Q+"(scope,path,epoch)",
+  "CREATE INDEX IF NOT EXISTS private_gallery_queue_checked ON "+Q+"(scope,epoch,checked_at,depth,fid)",
+  "CREATE INDEX IF NOT EXISTS private_gallery_queue_open ON "+Q+"(scope,epoch) WHERE recent_page>0",
+  "CREATE INDEX IF NOT EXISTS private_gallery_queue_new ON "+Q+"(scope,epoch,checked_at,depth,fid) WHERE recent_due<0",
+]
 const readBudgetSchema="CREATE TABLE IF NOT EXISTS "+R+" (day TEXT PRIMARY KEY, units INTEGER NOT NULL)"
 const schema = [
   "CREATE TABLE IF NOT EXISTS "+S+" (scope TEXT PRIMARY KEY, epoch INTEGER NOT NULL DEFAULT 1, pages INTEGER NOT NULL DEFAULT 0, done INTEGER NOT NULL DEFAULT 0, day TEXT NOT NULL DEFAULT '', day_pages INTEGER NOT NULL DEFAULT 0, lease TEXT NOT NULL DEFAULT '', lease_until INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '', completed_at INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 0, recent_pages INTEGER NOT NULL DEFAULT 0, recent_at INTEGER NOT NULL DEFAULT 0, last_full_pages INTEGER NOT NULL DEFAULT 0, last_full_dirs INTEGER NOT NULL DEFAULT 0, stats_dirty TEXT NOT NULL DEFAULT '*')",
   "CREATE TABLE IF NOT EXISTS "+Q+" (scope TEXT NOT NULL, epoch INTEGER NOT NULL, fid TEXT NOT NULL, path TEXT NOT NULL, depth INTEGER NOT NULL, page INTEGER NOT NULL DEFAULT 0, done INTEGER NOT NULL DEFAULT 0, next_check INTEGER NOT NULL DEFAULT 0, recent_page INTEGER NOT NULL DEFAULT 0, checked_at INTEGER NOT NULL DEFAULT 0, recent_due INTEGER NOT NULL DEFAULT 0, failures INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(scope,epoch,fid))",
   "CREATE INDEX IF NOT EXISTS private_gallery_queue_next ON "+Q+"(scope,epoch,done,depth,fid)",
+  ...galleryQueueIndexes,
   "CREATE TABLE IF NOT EXISTS "+I+" (scope TEXT NOT NULL, epoch INTEGER NOT NULL, fid TEXT NOT NULL, full_path TEXT NOT NULL, folder TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL, day TEXT NOT NULL, date_source TEXT NOT NULL, size INTEGER NOT NULL, tag TEXT NOT NULL, thumb_enc TEXT NOT NULL, shuffle INTEGER NOT NULL, source_updated TEXT NOT NULL DEFAULT '', thumb_checked INTEGER NOT NULL DEFAULT 0, duration_seconds REAL NOT NULL DEFAULT 0, PRIMARY KEY(scope,fid))",
   "CREATE INDEX IF NOT EXISTS private_gallery_date ON "+I+"(scope,epoch,day DESC,fid)",
   "CREATE INDEX IF NOT EXISTS private_gallery_shuffle ON "+I+"(scope,epoch,shuffle,fid)",
@@ -79,7 +90,25 @@ export const galleryTaskCas="EXISTS (SELECT 1 FROM "+Q+" WHERE scope=? AND epoch
 // 64 media are read through the existing stream index, not a full items scan.
 // An incremental page in progress continues first; otherwise recent media
 // folders, root, newly discovered folders, then oldest checked folders.
-export const galleryRecentTaskSql="WITH hot AS (SELECT DISTINCT folder FROM (SELECT folder FROM "+I+" INDEXED BY private_gallery_stream WHERE scope=? AND +epoch>=? ORDER BY day DESC,fid ASC LIMIT 64)), candidates AS (SELECT q.*,CASE WHEN q.path IN (SELECT folder FROM hot) THEN 0 WHEN q.fid='0' THEN 1 WHEN q.recent_due<0 THEN 2 ELSE 3 END AS priority FROM "+Q+" q WHERE q.scope=? AND q.epoch=?) SELECT * FROM candidates WHERE recent_due<=? OR (?=1 AND priority<=1 AND recent_page=0 AND checked_at>0 AND checked_at<=? AND recent_due>?) ORDER BY CASE WHEN recent_page>0 THEN 0 ELSE 1 END,priority,checked_at,depth,fid LIMIT 1"
+// Each class is one bounded index probe (the queue holds every folder and
+// almost all of them are due, so filtering it cost a full scan per tick).
+// A probe returns its class's best row, or a row of a better class that that
+// class's own probe returns too, so the best row of the union is the best of
+// the whole queue: the last probe is simply the first due row by last check.
+const recentDue="(q.recent_due<=? OR (?=1 AND q.checked_at>0 AND q.checked_at<=? AND q.recent_due>?))"
+export const galleryRecentTaskSql="WITH hot AS MATERIALIZED (SELECT DISTINCT folder FROM (SELECT folder FROM "+I+" INDEXED BY private_gallery_stream WHERE scope=? AND +epoch>=? ORDER BY day DESC,fid ASC LIMIT 64)), pick AS ("+
+  "SELECT q.* FROM "+Q+" q INDEXED BY private_gallery_queue_open WHERE q.scope=? AND q.epoch=? AND q.recent_page>0 AND q.recent_due<=?"+
+  " UNION ALL SELECT q.* FROM hot h CROSS JOIN "+Q+" q INDEXED BY private_gallery_queue_path WHERE q.scope=? AND q.path=h.folder AND q.epoch=? AND q.recent_page=0 AND "+recentDue+
+  " UNION ALL SELECT q.* FROM "+Q+" q WHERE q.scope=? AND q.epoch=? AND q.fid='0' AND q.recent_page=0 AND "+recentDue+
+  " UNION ALL SELECT * FROM (SELECT q.* FROM "+Q+" q INDEXED BY private_gallery_queue_new WHERE q.scope=? AND q.epoch=? AND q.recent_due<0 AND q.recent_page=0 ORDER BY q.checked_at,q.depth,q.fid LIMIT 1)"+
+  " UNION ALL SELECT * FROM (SELECT q.* FROM "+Q+" q INDEXED BY private_gallery_queue_checked WHERE q.scope=? AND q.epoch=? AND q.recent_due<=? ORDER BY q.checked_at,q.depth,q.fid LIMIT 1)"+
+  ") SELECT pick.*,CASE WHEN path IN (SELECT folder FROM hot) THEN 0 WHEN fid='0' THEN 1 WHEN recent_due<0 THEN 2 ELSE 3 END AS priority FROM pick ORDER BY CASE WHEN recent_page>0 THEN 0 ELSE 1 END,priority,checked_at,depth,fid LIMIT 1"
+// A manual refresh may re-check hot folders and root early: last checked over
+// 5 minutes ago and not due within the next 30.
+export function galleryRecentTaskArgs(scope:string,visible:number,epoch:number,now:number,manual:boolean){
+  const due=[now,manual?1:0,now-5*60000,now+30*60000]
+  return [scope,visible,scope,epoch,now,scope,epoch,...due,scope,epoch,...due,scope,epoch,scope,epoch,now]
+}
 export const galleryFullTaskSql="SELECT * FROM "+Q+" WHERE scope=? AND epoch=? AND done=0 AND next_check<=? ORDER BY depth,fid LIMIT 1"
 export const galleryLaneTaskCas=galleryTaskCas.slice(0,-1)+" AND recent_due=? AND checked_at=?)"
 const unfinished="EXISTS (SELECT 1 FROM "+Q+" q WHERE q.scope="+S+".scope AND q.epoch="+S+".epoch AND q.done=0)"
@@ -180,9 +209,14 @@ async function ensure(g:GalleryCtx) {
     for(const [table,cols] of additions)await addColumns(g.db,table,cols)
     state=await getState(g)
   }
-  // Incremental stats need the dirty-month list; "*" makes the first refresh
-  // after the upgrade a complete recount.
-  if(state&&state.stats_dirty===undefined){await addColumns(g.db,S,["stats_dirty TEXT NOT NULL DEFAULT '*'"]);state=await getState(g)}
+  // Bounded task selection and incremental stats: the queue indexes first, the
+  // dirty-month column last as the marker, so an interrupted upgrade resumes.
+  // "*" makes the first stats refresh after the upgrade a complete recount.
+  if(state&&state.stats_dirty===undefined){
+    await g.db.batch(galleryQueueIndexes.map(sql=>g.db.prepare(sql)))
+    await addColumns(g.db,S,["stats_dirty TEXT NOT NULL DEFAULT '*'"])
+    state=await getState(g)
+  }
   if(state&&!state.done&&Number(state.pages)===0&&!(await first(g.db,"SELECT 1 FROM "+Q+" WHERE scope=? AND epoch=? AND fid='0'",g.scope,state.epoch)))await query(g.db,"INSERT OR IGNORE INTO "+Q+"(scope,epoch,fid,path,depth) VALUES(?,?,'0',?,0)",g.scope,state.epoch,GALLERY_ROOT).run()
   return state
 }
@@ -229,7 +263,7 @@ async function scanStep(g:GalleryCtx,preferRecent=false,manual=false) {
   const manualFull=manual&&!preferRecent
   if(manualFull&&!fullAllowed)return {...publicState(s),worked:false}
   let recent=!!s.done||preferRecent||!fullAllowed||(!manualFull&&!Number(s.recent_at||0))
-  const recentTask=()=>first(g.db,galleryRecentTaskSql,g.scope,visibleEpoch(s),g.scope,s.epoch,now,manual&&preferRecent?1:0,now-5*60000,now+30*60000)
+  const recentTask=()=>first(g.db,galleryRecentTaskSql,...galleryRecentTaskArgs(g.scope,visibleEpoch(s),Number(s.epoch),now,manual&&preferRecent))
   const fullTask=()=>first(g.db,galleryFullTaskSql,g.scope,s.epoch,now)
   let task=recent?await recentTask():await fullTask()
   // Keep both lanes making progress; an explicit recent refresh never advances
@@ -779,3 +813,4 @@ galleryMemoryRouter.get("/timeline",async(c)=>{
     return ok(c,{items:await serialize(c,g,page,visibleEpoch(s)),next:items.length>PAGE_SIZE&&last?{key:plan.key(last),fid:last.fid}:null,epoch:Number(s.epoch)})
   }catch(e){return galleryFailure(c,e,"暂时无法读取照片，请稍后重试。")}
 })
+export { schema as gallerySchema }

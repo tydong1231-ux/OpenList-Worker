@@ -1,6 +1,6 @@
 // @ts-nocheck -- audit probe (real setupRouter, no network); kept out of `pnpm lint`.
 // Invariant (from fd1c4e0): a complete request body is never answered with 503 "retry".
-// Expected to FAIL on the current code: readJsonBody compares the decoded text length (the UTF-8 BOM is
+// Failed on the audited code (fixed in 3037321, passes since): readJsonBody compares the decoded text length (the UTF-8 BOM is
 // stripped by Request.text()) with the Content-Length byte count, so a complete BOM-prefixed JSON body is
 // classified as truncated and every retry gets 503 + X-OpenList-Retry: body.
 import assert from "node:assert/strict"

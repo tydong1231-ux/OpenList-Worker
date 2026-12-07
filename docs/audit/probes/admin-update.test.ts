@@ -1,6 +1,6 @@
 // @ts-nocheck -- audit probe (stubbed fetch, in-memory config store); kept out of `pnpm lint`.
 // Invariant: after POST /api/admin/storage/update, the saved addition = {...submitted, ...driver write-back}.
-// Expected to FAIL on the current code:
+// Failed on the audited code (fixed in 0cf509b; both cases pass since):
 //   - QuarkTV: getDriver() does `return getOrCreateDriver(...)` without `await` inside try/finally, so the
 //     finally drops the deferred-persistence flag before init's token write-back runs; persistQuarkState then
 //     sees a `modified` mismatch and throws -> HTTP 500, and the rotated tokens are discarded.

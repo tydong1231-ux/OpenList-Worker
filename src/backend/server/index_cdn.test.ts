@@ -43,6 +43,25 @@ function makeFakeAssets() {
 
 const headers = { accept: "text/html,application/xhtml+xml" }
 
+// "/" 现在由私有相册页接管（index.ts 的 app.get("/", serveGallery)），不再经过
+// 静态层；官方前端的 HTML 入口只剩 /index.html 走同一条注入分支，所以下面
+// 「HTML 入口」类用例都请求 /index.html。
+test("集成[根路径]: / 由相册页接管，不读静态层也不外呼 CDN", async () => {
+  const env = {
+    ASSETS: { fetch: () => { throw new Error("不应读取静态层") } },
+    ASSET_URLS: "https://cdn-root.example.com/dist",
+  }
+  const res = await withFetch(
+    () => app.request("/", { headers }, env as any),
+    async () => {
+      throw new Error("不应发起网络请求")
+    },
+  )
+  assert.equal(res.status, 200)
+  assert.equal(res.headers.get("cache-control"), "no-store, private")
+  assert.doesNotMatch(await res.text(), /OPENLIST_CONFIG/)
+})
+
 /** 在指定 fetch 实现下运行 fn（模拟 Worker 对 CDN 的外呼），结束后恢复 */
 async function withFetch(fn: any, impl: any) {
   const original = globalThis.fetch
@@ -82,7 +101,7 @@ test("集成[本地 HTML 路径]: CDN 有本地哈希时用本地 HTML，不拉 
     ASSET_URLS: "https://registry.npmmirror.com/@pkg/4.2.6/files/dist",
   }
   const res = await withFetch(
-    () => app.request("/", { headers }, env as any),
+    () => app.request("/index.html", { headers }, env as any),
     cdnImpl({ asset: true, log }),
   )
   assert.equal(res.status, 200)
@@ -102,7 +121,7 @@ test("集成[CDN HTML 路径]: 本地哈希不在 CDN 上时改用 CDN 的 index
   const log: string[] = []
   const env = { ASSETS: makeFakeAssets(), ASSET_URLS: "https://cdn-i1.example.com/dist" }
   const res = await withFetch(
-    () => app.request("/", { headers }, env as any),
+    () => app.request("/index.html", { headers }, env as any),
     cdnImpl({ asset: false, log }),
   )
   assert.equal(res.status, 200)
@@ -160,7 +179,7 @@ test("集成[降级]: 两条路径都不可用（CDN 拦截 .html）时不注入
     ASSET_URLS: "https://registry.npmmirror.com/@pkg/9.9.9/files/dist",
   }
   const res = await withFetch(
-    () => app.request("/", { headers }, env as any),
+    () => app.request("/index.html", { headers }, env as any),
     cdnImpl({ asset: false, html: null }),
   )
   assert.equal(res.status, 200)
@@ -168,10 +187,10 @@ test("集成[降级]: 两条路径都不可用（CDN 拦截 .html）时不注入
   assert.match(html, /cdn: undefined/, "两条路径都不可用时必须回退源站资源")
 })
 
-test("集成[ASSETS 路径]: 未配置 ASSET_URLS 时 / 原样返回（cdn: undefined 保留）", async () => {
+test("集成[ASSETS 路径]: 未配置 ASSET_URLS 时 /index.html 原样返回（cdn: undefined 保留）", async () => {
   const env = { ASSETS: makeFakeAssets() }
   const res = await withFetch(
-    () => app.request("/", { headers }, env as any),
+    () => app.request("/index.html", { headers }, env as any),
     async () => {
       throw new Error("不应发起网络请求")
     },
@@ -200,7 +219,7 @@ test("集成[零开销直通]: 未配置 ASSET_URLS 时 HTML 入口流式透传�
     },
   }
   const res = await withFetch(
-    () => app.request("/", { headers }, env as any),
+    () => app.request("/index.html", { headers }, env as any),
     async () => {
       throw new Error("不应发起网络请求")
     },
@@ -230,7 +249,7 @@ test("集成[编码头]: 注入 cdn 时清掉 content-encoding/content-length", 
     ASSET_URLS: "https://cdn-i4.example.com/dist",
   }
   const res = await withFetch(
-    () => app.request("/", { headers }, env as any),
+    () => app.request("/index.html", { headers }, env as any),
     cdnImpl({ asset: true }),
   )
   assert.equal(res.status, 200)
@@ -245,7 +264,7 @@ test("集成[编码头]: 注入 cdn 时清掉 content-encoding/content-length", 
 test("集成[降级]: CDN 不可达时回退本地 HTML 且不注入 cdn（不白屏）", async () => {
   const env = { ASSETS: makeFakeAssets(), ASSET_URLS: "https://cdn-down.example.com/dist" }
   const res = await withFetch(
-    () => app.request("/", { headers }, env as any),
+    () => app.request("/index.html", { headers }, env as any),
     async () => {
       throw new Error("network error")
     },
@@ -288,7 +307,7 @@ test("集成: $version 用构建期版本戳解析（不再落 latest）", async
       "https://cdn.jsdelivr.net/npm/@openlist-frontend/openlist-frontend@$version/dist",
   }
   const res = await withFetch(
-    () => app.request("/", { headers }, env as any),
+    () => app.request("/index.html", { headers }, env as any),
     cdnImpl({ asset: true, log }),
   )
   assert.equal(res.status, 200)

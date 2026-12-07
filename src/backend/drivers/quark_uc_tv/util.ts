@@ -19,6 +19,8 @@ const BuildDevice = "M2004J7AC"
 const BuildProduct = "M2004J7AC"
 const DeviceGpu = "Adreno (TM) 550"
 const ActivityRect = "{}"
+// Hard stop for one directory listing: 1,000 pages of 100 entries.
+const MAX_LIST_PAGES = 1000
 
 interface Conf {
   api: string
@@ -73,6 +75,11 @@ export function tokenTransportError(e: unknown): string {
 }
 function numericStatus(v: unknown): string {
   return (typeof v === "number" || typeof v === "string") && /^-?\d{1,9}$/.test(String(v)) ? String(v) : "unknown"
+}
+// total_count may be missing, a number or a numeric string. Trust it only as a
+// non-negative integer; without it a short page marks the end of a listing.
+function listingTotal(v: unknown): number | undefined {
+  return (typeof v === "number" || typeof v === "string") && /^\d{1,15}$/.test(String(v)) ? Number(v) : undefined
 }
 function objectData(v: any): Record<string, any> {
   return v && typeof v === "object" && !Array.isArray(v) ? v : {}
@@ -216,11 +223,16 @@ export class ClientQuarkUcTv {
     }
     const status = numericStatus(data.status)
     const errno = numericStatus(data.errno)
-    if (!resp.ok || Number(data.status) >= 400 || Number(data.status) < 0 || (data.errno !== undefined && Number(data.errno) !== 0)) {
+    // A status that is present but not an integer is a failure (NaN passed every
+    // comparison), as it is for the reference client whose field is an int.
+    const statusCode = data.status == null ? 0 : status === "unknown" ? Number.NaN : Number(status)
+    if (!resp.ok || !Number.isFinite(statusCode) || statusCode >= 400 || statusCode < 0 || (data.errno !== undefined && Number(data.errno) !== 0)) {
       const detail = [data.error_info, (data as any).agent_msg].filter(v => typeof v === "string").join(" ").toLowerCase()
       // Only classify recognized upstream descriptions, never echo credentials or raw response bodies.
       if (pathname === "/oauth/code") {
-        if (/过期|已失效|expired|expiration/.test(detail)) {
+        // Drop negated phrases first: "二维码未过期，等待扫码" is still pending.
+        const expiry = detail.replace(/尚未过期|未过期|没有过期|未失效|not (?:yet )?expired|(?:has|have) not expired|(?:hasn't|haven't) expired/g, "")
+        if (/过期|已失效|expired|expiration/.test(expiry)) {
           throw new QuarkTvError("QR_EXPIRED", "夸克授权二维码已过期，请生成新二维码")
         }
         if (/未扫码|未扫描|等待扫码|未确认|等待确认|未授权|pending|not scanned|not confirmed|waiting for/.test(detail)) {
@@ -342,18 +354,19 @@ export class ClientQuarkUcTv {
     })
     const data = resp.data as QuarkTvFilesData | undefined
     if (!Array.isArray(data?.files) || data.files.length > pageSize) throw new Error("Invalid listing")
-    const total = Number(data.total_count)
-    const hasTotal = data.total_count != null && Number.isSafeInteger(total) && total >= 0
-    return { files: data.files, done: data.files.length === 0 || (hasTotal ? pageIndex * pageSize + data.files.length >= total : data.files.length < pageSize),total:hasTotal?total:undefined }
+    const total = listingTotal(data.total_count)
+    return { files: data.files, done: data.files.length === 0 || (total !== undefined ? pageIndex * pageSize + data.files.length >= total : data.files.length < pageSize), total }
   }
 
   async getFiles(parentFid: string, timing?: QuarkListTiming): Promise<QuarkTvFile[]> {
     const all: QuarkTvFile[] = []
-    let pageIndex = 0
+    const seen = new Set<string>()
     const pageSize = 100
     const desc = this.addition.order_direction === "asc" ? "0" : "1"
     const orderBy = this.addition.order_by === "file_name" ? "1" : "3"
-    while (true) {
+    // Terminates for any upstream behaviour: each page must add an entry not
+    // seen before, and the page count is bounded besides.
+    for (let pageIndex = 0; pageIndex < MAX_LIST_PAGES; pageIndex++) {
       const started = Date.now()
       if (timing) timing.calls++
       const resp = await this.request<QuarkTvCommonResp>("/file", "GET", {
@@ -369,13 +382,23 @@ export class ClientQuarkUcTv {
         page_index: String(pageIndex),
       }).finally(() => { if (timing) timing.upstream_ms += Date.now() - started })
       const data = resp.data as QuarkTvFilesData | undefined
-      const files = data?.files || []
-      all.push(...files)
-      const total = data?.total_count
-      if (!files.length || (typeof total === "number" && all.length >= total) || (typeof total !== "number" && files.length < pageSize)) break
-      pageIndex++
+      const files = data?.files ?? []
+      if (!Array.isArray(files)) throw new QuarkTvError("INVALID_LISTING", "夸克接口返回的目录数据无效")
+      let added = 0
+      for (const f of files) {
+        const key = typeof f?.fid === "string" ? f.fid : ""
+        if (key) {
+          if (seen.has(key)) continue
+          seen.add(key)
+        }
+        all.push(f)
+        added++
+      }
+      const total = listingTotal(data?.total_count)
+      // An upstream that ignores page_index repeats a page: nothing new, stop.
+      if (!files.length || added === 0 || (total !== undefined ? all.length >= total : files.length < pageSize)) return all
     }
-    return all
+    throw new QuarkTvError("LISTING_TOO_LONG", "目录条目过多，无法完整列出")
   }
 
   async getDownloadUrl(fid: string, isVideo = false, preferStream = false): Promise<string> {

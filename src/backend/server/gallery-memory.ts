@@ -5,7 +5,7 @@ import { DriverQuarkUcTv } from "../drivers/quark_uc_tv/driver"
 import { galleryScopeForMount, pinGalleryMountIdentity } from "./gallery-mount-identity"
 import { getDisableIndex } from "../internal/driver/storageopts"
 import { getUserFromContext, getJwtSecret } from "./middlewares"
-import { deriveConfigEncryptionKey, encryptConfigValue, decryptConfigValue, sha256 } from "../pkg/crypto"
+import { deriveConfigEncryptionKey, encryptCompactValue, decryptCompactValue, sha256 } from "../pkg/crypto"
 import { assertSafeUrl, getTrustedHosts } from "../pkg/http"
 import { GALLERY_ROOT, safeName, safeFid, mediaKind, mediaDate, mediaTags, safeThumb, stableHash, buildMemoryGroups, liveStillStem, chooseLivePair, mediaDurationSeconds, galleryErrorCode, type IndexedMedia } from "./gallery-memory-model"
 
@@ -279,7 +279,9 @@ async function scanStep(g:GalleryCtx,preferRecent=false,manual=false) {
       const same=!!prev&&prev.full_path===path&&prev.kind===kind&&prev.day===date.day&&prev.date_source===date.date_source&&Number(prev.size)===sz&&prev.tag===tag&&prev.source_updated===updated&&Number(prev.duration_seconds||0)===duration
       const refreshThumb=!prev||!same||(!prev.has_thumb&&!!thumb)||(!!thumb&&now-Number(prev.thumb_checked||0)>=THUMB_REFRESH_MS)
       if(same&&!refreshThumb)return {same:f.fid,epoch:Number(prev.epoch)}
-      const encrypted=thumb?await encryptConfigValue(thumb,key):""
+      // New and refreshed rows use the compact form; thumbnails are re-encrypted
+      // weekly (THUMB_REFRESH_MS), so older hex rows convert without extra writes.
+      const encrypted=thumb?await encryptCompactValue(thumb,key):""
       return {changed:!same,media:[g.scope,s.epoch,f.fid,path,task.path,f.filename,kind,date.day,date.date_source,sz,tag,encrypted,stableHash(f.fid),updated,now,duration]}
     }))
     const dirs=found.filter(x=>x?.dir).map(x=>x!.dir!)
@@ -408,7 +410,7 @@ async function serialize(c:any,g:GalleryCtx,items:IndexedMedia[],epoch?:number) 
   return Promise.all(visible.map(async f=>({
     id:f.fid, name:f.name, full_path:f.full_path, folder:f.folder, kind:f.kind, size:f.size,
     day:f.day,date_source:f.date_source,tag:f.tag,is_dir:false,live:live.has(f.fid),duration:Number(f.duration_seconds||0),
-    thumb:f.thumb_enc?await decryptConfigValue(f.thumb_enc,key).then(safeThumb).catch(()=>""):"",
+    thumb:f.thumb_enc?await decryptCompactValue(f.thumb_enc,key).then(safeThumb).catch(()=>""):"",
     // Obtain short-lived links only for selected files through the authenticated media-link API.
     sign:"",
   })))

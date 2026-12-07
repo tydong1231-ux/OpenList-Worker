@@ -13,10 +13,21 @@ import { desCbcDecrypt, desCbcEncrypt } from "./legacy-ciphers"
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
-function hexEncode(buf: ArrayBuffer): string {
-  return Array.from(new Uint8Array(buf))
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("")
+// Lookup tables: the same output as toString(16)/parseInt, without allocating
+// a string and an array entry per byte (hex encoding was half of the gallery
+// cron's CPU time).
+const HEX_DIGITS = Array.from({ length: 256 }, (_, b) => b.toString(16).padStart(2, "0"))
+const HEX_VALUES = new Int8Array(128).fill(-1)
+for (let i = 0; i < 16; i++) {
+  HEX_VALUES["0123456789abcdef".charCodeAt(i)] = i
+  HEX_VALUES["0123456789ABCDEF".charCodeAt(i)] = i
+}
+
+export function hexEncode(buf: ArrayBuffer): string {
+  const bytes = new Uint8Array(buf)
+  let out = ""
+  for (let i = 0; i < bytes.length; i++) out += HEX_DIGITS[bytes[i]]
+  return out
 }
 
 function toBytes(data: string | Uint8Array): any {
@@ -24,11 +35,29 @@ function toBytes(data: string | Uint8Array): any {
   return data
 }
 
-function fromHex(hex: string): Uint8Array {
+export function fromHex(hex: string): Uint8Array {
   const bytes = new Uint8Array(hex.length / 2)
   for (let i = 0; i < bytes.length; i++) {
-    bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16)
+    const hi = HEX_VALUES[hex.charCodeAt(i * 2)] ?? -1
+    const lo = HEX_VALUES[hex.charCodeAt(i * 2 + 1)] ?? -1
+    // Anything but two hex digits keeps parseInt's exact (lenient) result.
+    bytes[i] = hi >= 0 && lo >= 0 ? (hi << 4) | lo : parseInt(hex.slice(i * 2, i * 2 + 2), 16)
   }
+  return bytes
+}
+
+function base64FromBytes(bytes: Uint8Array): string {
+  let binary = ""
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000) as unknown as number[])
+  }
+  return btoa(binary)
+}
+
+function bytesFromBase64(text: string): Uint8Array {
+  const binary = atob(text)
+  const bytes = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
   return bytes
 }
 
@@ -313,6 +342,42 @@ export async function decryptConfigValue(
     { name: "AES-GCM", iv: iv as any },
     key,
     cipherBuf as any,
+  )
+  return new TextDecoder().decode(plainBuf)
+}
+
+/**
+ * The cipher of encryptConfigValue() (AES-256-GCM, random 96-bit IV) in a
+ * compact text form: base64(iv || ciphertext). About two thirds the length of
+ * "hexIV:hexCiphertext", far cheaper to encode, and never contains ':', so the
+ * two forms cannot be confused.
+ */
+export async function encryptCompactValue(
+  data: string,
+  key: CryptoKey,
+): Promise<string> {
+  const iv = crypto.getRandomValues(new Uint8Array(12))
+  const cipher = new Uint8Array(
+    await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, toBytes(data)),
+  )
+  const sealed = new Uint8Array(iv.length + cipher.length)
+  sealed.set(iv)
+  sealed.set(cipher, iv.length)
+  return base64FromBytes(sealed)
+}
+
+/** Decrypt encryptCompactValue() output, or encryptConfigValue() output stored before it. */
+export async function decryptCompactValue(
+  encryptedData: string,
+  key: CryptoKey,
+): Promise<string> {
+  if (encryptedData.includes(":")) return decryptConfigValue(encryptedData, key)
+  const sealed = bytesFromBase64(encryptedData)
+  if (sealed.length < 12 + 16) throw new Error("Invalid compact encrypted data")
+  const plainBuf = await crypto.subtle.decrypt(
+    { name: "AES-GCM", iv: sealed.subarray(0, 12) as any },
+    key,
+    sealed.subarray(12) as any,
   )
   return new TextDecoder().decode(plainBuf)
 }

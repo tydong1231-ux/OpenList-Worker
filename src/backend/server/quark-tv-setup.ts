@@ -62,7 +62,8 @@ export function normalizeQrImage(value: string): string {
 function diagnostic(e: unknown, fallback: string) {
   return e instanceof QuarkTvError ? e.diagnostic : fallback
 }
-export const quarkTvSetupRouter = new Hono()
+// DB is the optional D1 binding that holds the gallery's account binding.
+export const quarkTvSetupRouter = new Hono<{ Bindings: { DB?: any } }>()
 quarkTvSetupRouter.use("*", async (c, next) => {
   await next()
   c.header("Cache-Control", "no-store, private")

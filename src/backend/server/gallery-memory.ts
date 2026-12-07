@@ -436,7 +436,7 @@ export async function runGalleryCron(env:any,scheduledTime:number) {
   // Do not accelerate an unrelated stale scope's unfinished generation.
   if(!recentSlot){const state=await getState(g);if(!state||publicState(state).limited||(state.done&&!publicState(state).refresh_due))return}
   const result=await scanStep(g,recentSlot)
-  if(result.worked)console.log("[GalleryCron] indexed page",{lane:result.recent?"recent":"full",pages:result.pages,recent_pages:result.recent_pages,found:result.found||0,done:result.done})
+  if(result.worked&&"recent" in result)console.log("[GalleryCron] indexed page",{lane:result.recent?"recent":"full",pages:result.pages,recent_pages:result.recent_pages,found:result.found||0,done:result.done})
   // Stats are generated only by scheduled work, never by a page view.
   if(regular)await refreshGalleryStats(g)
 }

@@ -148,7 +148,7 @@ async function rateLimitMiddleware(c: any, next: () => Promise<void>) {
 // 跳过：非 JSON content-type（multipart 上传等）、/api/task/*
 // （EdgeOne Schedules 定时调度，payload 由平台注入）与非 /api 路径。
 //
-// Hono 会缓存已读取的 body 文本（bodyCache.text），此处预读后
+// Hono 会缓存已读取的 body（bodyCache），此处预读后
 // handler 里的 c.req.json() 复用缓存，不会二次消费请求流；反过来，
 // 读取失败时缓存里留下的是 rejected Promise，所以**绝不能**放行到
 // handler 去"再试一次"——只能返回 503 让客户端重发新请求。
@@ -180,29 +180,33 @@ async function readJsonBody(c: Context): Promise<BodyReadResult> {
     return { ok: false, reason: "body-used", declared }
   }
 
-  let text: string
+  // 读原始字节而不是 text()：截断判定必须按字节比较。text() 解码时会去掉
+  // 开头的 UTF-8 BOM，拿解码后的长度去比 Content-Length，会把带 BOM 的完整
+  // 请求误判为截断，客户端每次重试都得到 503。
+  let bytes: ArrayBuffer
   try {
-    text = await c.req.text()
+    bytes = await c.req.arrayBuffer()
   } catch (err) {
     const message = (err as Error)?.message ?? String(err)
     return { ok: false, reason: `read-failed:${message}`, declared }
   }
 
   // Content-Length 声明了字节数却读到更少 = 流被提前 EOF（截断）。
-  // 有 content-encoding 时长度不可比（读到的可能是解压后文本），跳过该判定。
-  // UTF-8 字节数恒 >= JS 字符串长度，故 declared <= text.length 时不可能被截断，
-  // 免掉常见 ASCII 请求上的一次全量编码。
+  // 有 content-encoding 时长度不可比（读到的可能是解压后内容），跳过该判定。
   const encoding = (
     c.req.header("content-encoding") || "identity"
   ).toLowerCase()
-  if (declared > 0 && encoding === "identity" && declared > text.length) {
-    const actual = text ? new TextEncoder().encode(text).byteLength : 0
-    if (actual < declared) {
-      return { ok: false, reason: `truncated:${actual}/${declared}`, declared }
+  if (declared > 0 && encoding === "identity" && bytes.byteLength < declared) {
+    return {
+      ok: false,
+      reason: `truncated:${bytes.byteLength}/${declared}`,
+      declared,
     }
   }
 
-  return { ok: true, text }
+  // 与 Request.text() 相同的解码（UTF-8，去掉 BOM）。原始字节已在 Hono 的
+  // body 缓存里，handler 里的 c.req.json()/text() 由它派生，不会二次消费请求流。
+  return { ok: true, text: new TextDecoder().decode(bytes) }
 }
 
 async function jsonBodyGuard(c: Context, next: () => Promise<void>) {

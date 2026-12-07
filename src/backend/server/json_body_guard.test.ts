@@ -168,3 +168,39 @@ test("GET 请求不读 body（平台丢包只影响写请求）", async () => {
 
   assert.notEqual(res.status, 503)
 })
+
+test("带 UTF-8 BOM 的完整 JSON body 与不带 BOM 时结果一致，不会被误判为截断", async () => {
+  const json = new TextEncoder().encode(JSON.stringify({ username: "u", password: "p" }))
+  const statuses: number[] = []
+  for (const bytes of [json, new Uint8Array([0xef, 0xbb, 0xbf, ...json])]) {
+    const res = await buildApp().request(
+      jsonPost("/api/auth/login", bytes, { "content-length": String(bytes.byteLength) }),
+      undefined,
+      env,
+    )
+    statuses.push(res.status)
+  }
+  assert.notEqual(statuses[0], 503)
+  assert.equal(statuses[1], statuses[0])
+})
+
+test("按字节判定截断：任意截断点都是 503，只有完整 body 交给 handler（含 BOM 与多字节字符）", async () => {
+  const json = new TextEncoder().encode(JSON.stringify({ username: "用户", password: "密码" }))
+  for (const full of [json, new Uint8Array([0xef, 0xbb, 0xbf, ...json])]) {
+    for (let cut = 0; cut <= full.byteLength; cut++) {
+      const res = await buildApp().request(
+        jsonPost("/api/auth/login", full.slice(0, cut), { "content-length": String(full.byteLength) }),
+        undefined,
+        env,
+      )
+      const message = (await envelope(res)).message
+      if (cut < full.byteLength) {
+        assert.equal(res.status, 503, `cut=${cut}/${full.byteLength}`)
+        assert.equal(message, RETRY_MESSAGE)
+      } else {
+        assert.notEqual(res.status, 503, `complete body (${full.byteLength} bytes) was rejected`)
+        assert.notEqual(message, RETRY_MESSAGE)
+      }
+    }
+  }
+})

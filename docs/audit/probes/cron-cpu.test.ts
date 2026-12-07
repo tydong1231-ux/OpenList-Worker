@@ -1,4 +1,4 @@
-// @ts-nocheck -- audit probe: needs `pnpm add -D fast-check`; kept out of `pnpm lint` until then.
+// @ts-nocheck -- audit probe (node:sqlite + test-only fakes, no fast-check); kept out of `pnpm lint`.
 // Model-based check of the real gallery cron (runGalleryCron → scanStep) on node:sqlite + a fake Quark TV API.
 // Measurement only: worker-side JS CPU per cron tick (SQLite time excluded) while indexing 100-photo pages.
 import { test } from "node:test"

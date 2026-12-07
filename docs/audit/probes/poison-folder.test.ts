@@ -1,4 +1,4 @@
-// @ts-nocheck -- audit probe: needs `pnpm add -D fast-check`; kept out of `pnpm lint` until then.
+// @ts-nocheck -- audit probe (node:sqlite + test-only fakes, no fast-check); kept out of `pnpm lint`.
 // Model-based check of the real gallery cron (runGalleryCron → scanStep) on node:sqlite + a fake Quark TV API.
 // Scenario: one queued folder always fails upstream (e.g. it was deleted after discovery).
 // Expected to FAIL on the current code: it asserts the invariant we want (no starvation, no budget drain).

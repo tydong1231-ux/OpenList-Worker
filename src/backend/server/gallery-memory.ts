@@ -52,7 +52,6 @@ const schema = [
   "CREATE INDEX IF NOT EXISTS private_gallery_queue_next ON "+Q+"(scope,epoch,done,depth,fid)",
   ...galleryQueueIndexes,
   "CREATE TABLE IF NOT EXISTS "+I+" (scope TEXT NOT NULL, epoch INTEGER NOT NULL, fid TEXT NOT NULL, full_path TEXT NOT NULL, folder TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL, day TEXT NOT NULL, date_source TEXT NOT NULL, size INTEGER NOT NULL, tag TEXT NOT NULL, thumb_enc TEXT NOT NULL, shuffle INTEGER NOT NULL, source_updated TEXT NOT NULL DEFAULT '', thumb_checked INTEGER NOT NULL DEFAULT 0, duration_seconds REAL NOT NULL DEFAULT 0, PRIMARY KEY(scope,fid))",
-  "CREATE INDEX IF NOT EXISTS private_gallery_date ON "+I+"(scope,epoch,day DESC,fid)",
   "CREATE INDEX IF NOT EXISTS private_gallery_shuffle ON "+I+"(scope,epoch,shuffle,fid)",
   "CREATE INDEX IF NOT EXISTS private_gallery_stream ON "+I+"(scope,day DESC,fid)",
   "CREATE INDEX IF NOT EXISTS private_gallery_stream_kind ON "+I+"(scope,kind,day DESC,fid)",
@@ -212,8 +211,11 @@ async function ensure(g:GalleryCtx) {
   // Bounded task selection and incremental stats: the queue indexes first, the
   // dirty-month column last as the marker, so an interrupted upgrade resumes.
   // "*" makes the first stats refresh after the upgrade a complete recount.
+  // private_gallery_date (scope,epoch,day,fid) served no query the stream and
+  // shuffle indexes do not, yet every weekly re-stamp of a photo rewrote it:
+  // dropping it is free in D1 and cuts that write from 3 rows to 2.
   if(state&&state.stats_dirty===undefined){
-    await g.db.batch(galleryQueueIndexes.map(sql=>g.db.prepare(sql)))
+    await g.db.batch(["DROP INDEX IF EXISTS private_gallery_date",...galleryQueueIndexes].map(sql=>g.db.prepare(sql)))
     await addColumns(g.db,S,["stats_dirty TEXT NOT NULL DEFAULT '*'"])
     state=await getState(g)
   }

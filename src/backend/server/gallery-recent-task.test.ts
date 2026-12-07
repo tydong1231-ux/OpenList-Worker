@@ -80,7 +80,7 @@ test("every queue access is a bounded index search, never a scan of the queue", 
   assert.deepEqual({ ...(db.prepare(galleryRecentTaskSql).get(...args) as any) }, { ...(db.prepare(OLD).get(...oldArgs("s", 1, 1, 10 ** 12, false)) as any) })
 })
 
-test("an installation from before the upgrade gains the indexes and the dirty-month column on its next tick", async (t) => {
+test("an installation from before the upgrade gains the indexes, loses the redundant one, and gets the dirty-month column on its next tick", async (t) => {
   const NEW_INDEXES = ["private_gallery_queue_path", "private_gallery_queue_checked", "private_gallery_queue_open", "private_gallery_queue_new"]
   const DOWNGRADE = START + 3 * 3600000, ADDED = START + 5 * 3600000
   const upstream: Upstream = (fid, now) => {
@@ -95,16 +95,18 @@ test("an installation from before the upgrade gains the indexes and the dirty-mo
     if (tick === DOWNGRADE) {
       // What production looks like before this change is deployed.
       for (const name of NEW_INDEXES) db.exec("DROP INDEX " + name)
+      db.exec("CREATE INDEX private_gallery_date ON private_gallery_items(scope,epoch,day DESC,fid)")
       db.exec("ALTER TABLE private_gallery_state DROP COLUMN stats_dirty")
       downgraded = true
     } else if (downgraded && !migrated && (db.prepare("PRAGMA table_info(private_gallery_state)").all() as any[]).some((c) => c.name === "stats_dirty")) {
-      migrated = { at: tick, indexes: indexes(db), dirty: one(db, "SELECT stats_dirty FROM private_gallery_state").stats_dirty }
+      migrated = { at: tick, indexes: indexes(db), dirty: one(db, "SELECT stats_dirty FROM private_gallery_state").stats_dirty, date: one(db, "SELECT name FROM sqlite_master WHERE name='private_gallery_date'").name }
     }
   })
   listingsAfter = listings.filter((l) => l.at > DOWNGRADE).length
   assert.ok(migrated, "migrated again after the downgrade")
   assert.ok(migrated.at <= DOWNGRADE + 15 * 60000, "by the next scan (the next recent slot at the latest)")
   for (const name of NEW_INDEXES) assert.ok(migrated.indexes.includes(name), `${name} recreated: ${migrated.indexes}`)
+  assert.equal(migrated.date, undefined, "the redundant date index is dropped")
   // Unknown until a full recount; while nothing changes the old payload stays exact.
   assert.equal(migrated.dirty, "*")
   assert.ok(listingsAfter > 3, `the recent lane kept listing folders: ${listingsAfter}`)

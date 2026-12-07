@@ -25,7 +25,6 @@ test("gallery lookup plans use bounded index seeks even after ANALYZE",()=>{
   const db=new DatabaseSync(":memory:")
   try{
     db.exec(`CREATE TABLE private_gallery_items(scope TEXT NOT NULL,epoch INTEGER NOT NULL,fid TEXT NOT NULL,folder TEXT NOT NULL,name TEXT NOT NULL,kind TEXT NOT NULL,day TEXT NOT NULL,size INTEGER NOT NULL,tag TEXT NOT NULL,shuffle INTEGER NOT NULL,PRIMARY KEY(scope,fid));
-    CREATE INDEX private_gallery_date ON private_gallery_items(scope,epoch,day DESC,fid);
     CREATE INDEX private_gallery_shuffle ON private_gallery_items(scope,epoch,shuffle,fid);
     CREATE INDEX private_gallery_stream ON private_gallery_items(scope,day DESC,fid);
     CREATE INDEX private_gallery_stream_kind ON private_gallery_items(scope,kind,day DESC,fid);

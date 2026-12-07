@@ -11,6 +11,10 @@ name: Build Verify
 # 因此"部署用的后端代码"完全取决于构建链路能否跑通，本工作流就是这条链路的看门人：
 # 按平台一致的顺序安装、拉取前端、构建，并校验产物确实生成；同时断言入库的
 # 两处入口仍是占位文件（防止误提交 2MB 构建产物）。任一步失败即失败。
+#
+# 构建之前先过三道关：tsc 类型检查、仓库里跟踪的全部 *.test.ts（docs/ 下的
+# 审计探针除外，它们依赖未安装的 fast-check）、存储后端回归脚本。测试只用
+# 本地 SQLite / 内存桩和 127.0.0.1，不访问外网，也不碰生产 D1。
 
 on:
   push:
@@ -21,11 +25,13 @@ on:
       - "api/**"
       - "functions/**"
       - "scripts/**"
+      - "tests/**"
       - "middleware.js"
       - "edgeone.json"
       - "wrangler.jsonc"
       - "package.json"
       - "pnpm-lock.yaml"
+      - "tsconfig.json"
       - ".github/workflows/build-verify.yml"
   pull_request:
     paths:
@@ -33,11 +39,13 @@ on:
       - "api/**"
       - "functions/**"
       - "scripts/**"
+      - "tests/**"
       - "middleware.js"
       - "edgeone.json"
       - "wrangler.jsonc"
       - "package.json"
       - "pnpm-lock.yaml"
+      - "tsconfig.json"
       - ".github/workflows/build-verify.yml"
   workflow_dispatch:
 
@@ -68,8 +76,15 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Gallery UI, SQL and cron regression (local SQLite, no production D1)
-        run: pnpm exec tsx --test src/backend/server/gallery-ui.test.ts src/backend/server/gallery-cron.test.ts src/backend/server/gallery-mount-identity.test.ts src/backend/drivers/quark_uc_tv/login.test.ts
+      - name: Typecheck
+        run: pnpm lint
+
+      # Every tracked test file, so a new test runs in CI without editing this list.
+      - name: Unit, property and regression tests (local SQLite, no network, no production D1)
+        run: pnpm test
+
+      - name: Storage backend regression script (loopback only)
+        run: pnpm exec tsx scripts/_regress.mjs
 
       - name: Live Photo layout and touch gestures in headless Chromium
         run: pnpm exec tsx scripts/test-gallery-live-browser.mjs

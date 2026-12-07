@@ -50,6 +50,7 @@
     "deploy:worker": "wrangler deploy --yes",
     "deploy": "node scripts/deploy.js",
     "build:all": "npm run build",
+    "test": "git ls-files -z \"*.test.ts\" \":!:docs/\" | xargs -0 tsx --test",
     "test:189": "tsx --test src/backend/drivers/189/*.test.ts",
     "test:drivers": "tsx --test \"src/backend/drivers/**/*.test.ts\"",
     "test:server": "tsx --test \"src/backend/server/*.test.ts\"",

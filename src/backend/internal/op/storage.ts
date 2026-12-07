@@ -192,6 +192,35 @@ async function persistQuarkState(storageConfig: any, state: Record<string, any>)
   storageConfig.addition = st.addition
 }
 
+/**
+ * Persist a driver write-back (refreshed token, session, login state) by
+ * patching only the fields in `patch`.
+ *
+ * The in-flight config keeps everything else it already had: on the admin
+ * update path that is what the admin just submitted, so copying the stored
+ * row over it would silently undo the edit. With deferred persistence the
+ * caller saves the in-flight config; otherwise the stored row is patched the
+ * same way and saved, unless it already holds these values.
+ */
+async function writeBackAddition(storageConfig: any, patch: Record<string, any>): Promise<void> {
+  if (!storageConfig || typeof storageConfig !== "object") return
+  const next = JSON.stringify({ ...parseAddition(storageConfig), ...patch })
+  if (deferredTokenPersistence.has(storageConfig)) {
+    storageConfig.addition = next
+    return
+  }
+  const db = await getDb()
+  const st = (db.storages || []).find((s: any) => s.id === storageConfig.id)
+  // Read the stored values before touching storageConfig: it may be the very
+  // object held in the db snapshot.
+  const stored = st ? { ...parseAddition(st) } : undefined
+  storageConfig.addition = next
+  if (!st || !stored) return
+  if (Object.entries(patch).every(([k, v]) => stored[k] === v)) return
+  st.addition = JSON.stringify({ ...stored, ...patch })
+  await saveDb(db)
+}
+
 function parseAddition(storageConfig?: any): any {
   const additionStr = storageConfig?.addition
   if (!additionStr) return {}
@@ -247,23 +276,7 @@ async function createDriver(
       parseAddition(storageConfig),
       async (refreshToken) => {
         try {
-          const db = await getDb()
-          const st = (db.storages || []).find(
-            (s: any) => s.id === storageConfig?.id,
-          )
-          if (!st) return
-          const stAddition =
-            typeof st.addition === "string"
-              ? JSON.parse(st.addition || "{}")
-              : st.addition || {}
-          stAddition.refresh_token = refreshToken
-          st.addition = JSON.stringify(stAddition)
-          // The admin update path persists updatedStorage after driver init.
-          // Keep that object in sync so its final save cannot restore the old
-          // refresh token over the rotated token saved here.
-          storageConfig.addition = st.addition
-          if (deferredTokenPersistence.has(storageConfig)) return
-          await saveDb(db)
+          await writeBackAddition(storageConfig, { refresh_token: refreshToken })
         } catch (e) {
           console.warn("[Onedrive] failed to persist refresh token:", e)
         }
@@ -1037,48 +1050,19 @@ async function createDriver(
       addition,
       async (authorization) => {
         try {
-          const db = await getDb()
-          const st = (db.storages || []).find(
-            (s: any) => s.id === storageConfig?.id,
-          )
-          if (!st) return
-          const stAddition =
-            typeof st.addition === "string"
-              ? JSON.parse(st.addition || "{}")
-              : st.addition || {}
-          stAddition.authorization = authorization
-          st.addition = JSON.stringify(stAddition)
-          // Keep the in-flight admin update object in sync so it cannot overwrite
-          // the newly refreshed authorization with the previous value.
-          storageConfig.addition = st.addition
-          if (deferredTokenPersistence.has(storageConfig)) return
-          await saveDb(db)
+          await writeBackAddition(storageConfig, { authorization })
         } catch (e) {
           console.warn("[139] failed to persist refreshed authorization:", e)
         }
       },
       async (state) => {
         try {
-          const db = await getDb()
-          const st = (db.storages || []).find(
-            (s: any) => s.id === storageConfig?.id,
-          )
-          if (!st) return
-          const stAddition =
-            typeof st.addition === "string"
-              ? JSON.parse(st.addition || "{}")
-              : st.addition || {}
-          if (state.authorization)
-            stAddition.authorization = state.authorization
-          if (state.userDomainId) {
-            stAddition.user_domain_id = state.userDomainId
-          }
-          stAddition.mail_cookies = state.mailCookies
-          stAddition.sms_code = state.smsCode
-          st.addition = JSON.stringify(stAddition)
-          storageConfig.addition = st.addition
-          if (deferredTokenPersistence.has(storageConfig)) return
-          await saveDb(db)
+          await writeBackAddition(storageConfig, {
+            ...(state.authorization ? { authorization: state.authorization } : {}),
+            ...(state.userDomainId ? { user_domain_id: state.userDomainId } : {}),
+            mail_cookies: state.mailCookies,
+            sms_code: state.smsCode,
+          })
         } catch (e) {
           console.warn("[139] failed to persist login state:", e)
         }
@@ -1093,34 +1077,10 @@ async function createDriver(
     const addition = parseAddition(storageConfig)
     driver = new MegaDriver(addition, async (session) => {
       try {
-        const db = await getDb()
-        const st = (db.storages || []).find((s: any) => s.id === storageConfig?.id)
-        if (!st) return
-        const stAddition =
-          typeof st.addition === "string"
-            ? JSON.parse(st.addition || "{}")
-            : st.addition || {}
-        if (
-          stAddition.sid === session.sid &&
-          stAddition.master_key === session.masterKey
-        ) {
-          return
-        }
-        stAddition.sid = session.sid
-        stAddition.master_key = session.masterKey
-        st.addition = JSON.stringify(stAddition)
-        // /admin/storage/update 会用提交前的 updatedStorage 覆盖 db，这里同步
-        // 写回它，避免刚拿到的会话被旧快照冲掉（与 139/GuangYaPan 的处理一致）。
-        if (deferredTokenPersistence.has(storageConfig)) {
-          storageConfig.addition = JSON.stringify({
-            ...parseAddition(storageConfig),
-            sid: session.sid,
-            master_key: session.masterKey,
-          })
-          return
-        }
-        storageConfig.addition = st.addition
-        await saveDb(db)
+        await writeBackAddition(storageConfig, {
+          sid: session.sid,
+          master_key: session.masterKey,
+        })
       } catch (e) {
         console.warn("[Mega] failed to persist session:", e)
       }
@@ -1286,31 +1246,9 @@ async function createDriver(
     const addition = parseAddition(storageConfig)
     driver = new GuangYaPanDriver(addition, async (changes) => {
       try {
-        const db = await getDb()
-        const st = (db.storages || []).find(
-          (s: any) => s.id === storageConfig?.id,
-        )
-        if (!st) return
-        const stAddition =
-          typeof st.addition === "string"
-            ? JSON.parse(st.addition || "{}")
-            : st.addition || {}
         // 合并需要持久化的字段（access_token/refresh_token/verification_id/
         // captcha_token/send_code 等），空串用于显式清除一次性字段
-        Object.assign(stAddition, changes)
-        st.addition = JSON.stringify(stAddition)
-        // 把驱动回写同步给 in-flight 的 updatedStorage：/admin/storage/update 会用
-        // updatedStorage 覆盖 db，若不同步，驱动刚写入的登录态（verification_id 等）
-        // 会被提交前的旧快照覆盖。这里以本次提交的 addition 为基底叠加驱动改动，
-        // 既保留登录态，也不会把用户本次编辑的其它配置项回退成旧值。
-        if (deferredTokenPersistence.has(storageConfig)) {
-          storageConfig.addition = JSON.stringify({
-            ...parseAddition(storageConfig),
-            ...changes,
-          })
-          return
-        }
-        await saveDb(db)
+        await writeBackAddition(storageConfig, changes)
       } catch (e) {
         console.warn("[GuangYaPan] failed to persist changes:", e)
       }
@@ -1342,7 +1280,7 @@ export async function getDriver(
       .toLowerCase()
       .replace(/[^a-z0-9]/g, "")
     if (normDriver === "local") {
-      return createDriver(driverName, storageConfig)
+      return await createDriver(driverName, storageConfig)
     }
 
     if (!storageConfig) {
@@ -1355,7 +1293,11 @@ export async function getDriver(
     const cached = driverCache.get(cacheKey)
     if (cached) return cached
 
-    return getOrCreateDriver(driverInitCache, cacheKey, async () => {
+    // `return await`, not `return`: the `finally` below must run only after
+    // driver init has finished. Without the await it runs as soon as the
+    // promise is returned, so token write-backs that happen after an await
+    // inside init no longer see the deferral and race the caller's save.
+    return await getOrCreateDriver(driverInitCache, cacheKey, async () => {
       const ready = driverCache.get(cacheKey)
       if (ready) return ready
       const driver = await createDriver(driverName, storageConfig)

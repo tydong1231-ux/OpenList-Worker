@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { DatabaseSync } from "node:sqlite"
-import { GALLERY_CRON, shouldRunGalleryCron, galleryFidLookupSql, galleryLiveLookupSql, galleryRecentSql, galleryTaskCas, galleryStatsRefreshSql, galleryRecentTaskSql, galleryFullTaskSql, galleryLaneTaskCas, galleryCompleteFullSql, galleryProgressSql, galleryPrefersRecent, galleryLaneBudget, galleryNeedsFullSql } from "./gallery-memory"
+import { GALLERY_CRON, shouldRunGalleryCron, galleryFidLookupSql, galleryLiveLookupSql, galleryRecentSql, galleryTaskCas, galleryStatsRefreshSql, galleryStatsMonthsSql, galleryRecentTaskSql, galleryFullTaskSql, galleryLaneTaskCas, galleryCompleteFullSql, galleryProgressSql, galleryPrefersRecent, galleryLaneBudget, galleryNeedsFullSql } from "./gallery-memory"
 
 test("cron interleaves incremental slots every 15 minutes and historical slots every five minutes",()=>{
   const at=(h:number,m:number)=>Date.UTC(2026,10,25,h,m)
@@ -51,13 +51,20 @@ test("gallery lookup plans use bounded index seeks even after ANALYZE",()=>{
     assert.deepEqual(db.prepare(live).all(...args).map(r=>r.fid),["f1"])
     insert.run("s",2,"mov2","/folder1","p1.mov","video","2026-11-24",1000,"",30001)
     assert.equal(db.prepare(live).all(...args).length,0)
+    const months=galleryStatsMonthsSql(2),monthArgs=["2026-11-00","2026-11-99","2026-10-00","2026-10-99","s",1] as const
+    const mp=plan(months,...monthArgs)
+    assert.match(mp,/SEARCH i USING INDEX private_gallery_stream \(scope=\? AND day>\? AND day<\?\)/)
+    assert.doesNotMatch(mp,/SCAN i\b/)
+    assert.deepEqual(db.prepare(months).all(...monthArgs).map(r=>({...r})),[{month:"2026-11",kind:"image",n:30000,tagged:0},{month:"2026-11",kind:"video",n:2,tagged:0}])
     const refresh=db.prepare(galleryStatsRefreshSql)
-    refresh.run("s","first",1000,"s",1,"s","first",0)
+    refresh.run("s","first",1000,"s",1,"s",null,"s",null)
     const stats=()=>db.prepare("SELECT signature,payload FROM private_gallery_stats WHERE scope='s'").get()!
     assert.equal(JSON.parse(String(stats().payload)).reduce((n:number,m:any)=>n+m.n,0),30002)
-    assert.equal(refresh.run("s","second",2000,"s",1,"s","second",0).changes,0)
+    // A refresh that read an older version (here: no row yet) publishes nothing.
+    assert.equal(refresh.run("s","second",2000,"s",1,"s",null,"s",null).changes,0)
     assert.equal(stats().signature,"first")
-    assert.equal(refresh.run("s","second",3000,"s",2,"s","second",2000).changes,1)
+    assert.equal(refresh.run("s","second",3000,"s",2,"s","first","s",999).changes,0)
+    assert.equal(refresh.run("s","second",3000,"s",2,"s","first","s",1000).changes,1)
     assert.equal(stats().signature,"second")
     assert.equal(JSON.parse(String(stats().payload)).reduce((n:number,m:any)=>n+m.n,0),10002)
   }finally{db.close()}
@@ -118,18 +125,21 @@ test("recent lane can revisit completed and incomplete directories without advan
 test("full receipt is not written until every discovered directory has completed",()=>{
   const db=new DatabaseSync(":memory:")
   try{
-    db.exec("CREATE TABLE private_gallery_state(scope TEXT,epoch INTEGER,pages INTEGER,done INTEGER,completed_at INTEGER,last_full_pages INTEGER,last_full_dirs INTEGER,lease TEXT,lease_until INTEGER,error TEXT); CREATE TABLE private_gallery_queue(scope TEXT,epoch INTEGER,fid TEXT,done INTEGER,checked_at INTEGER); INSERT INTO private_gallery_state VALUES('s',1,843,0,0,0,0,'one',100,''); INSERT INTO private_gallery_queue VALUES('s',1,'root',1,100),('s',1,'new',0,0);")
+    db.exec("CREATE TABLE private_gallery_state(scope TEXT,epoch INTEGER,pages INTEGER,done INTEGER,completed_at INTEGER,last_full_pages INTEGER,last_full_dirs INTEGER,lease TEXT,lease_until INTEGER,error TEXT,stats_dirty TEXT NOT NULL DEFAULT ''); CREATE TABLE private_gallery_queue(scope TEXT,epoch INTEGER,fid TEXT,done INTEGER,checked_at INTEGER); INSERT INTO private_gallery_state VALUES('s',1,843,0,0,0,0,'one',100,'',''); INSERT INTO private_gallery_queue VALUES('s',1,'root',1,100),('s',1,'new',0,0);")
     const finish=db.prepare(galleryCompleteFullSql),state=()=>db.prepare("SELECT * FROM private_gallery_state").get()!
-    assert.equal(finish.run(1000,"s","one").changes,1)
+    assert.equal(finish.run(1000,",2026-11",",2026-11","s","one").changes,1)
+    assert.equal(state().stats_dirty,",2026-11")
     assert.equal(state().done,0);assert.equal(state().pages,844);assert.equal(state().completed_at,0);assert.equal(state().last_full_pages,0)
-    assert.equal(finish.run(2000,"s","one").changes,0)
+    assert.equal(finish.run(2000,",2026-10",",2026-10","s","one").changes,0)
+    assert.equal(state().stats_dirty,",2026-11","a stale lease records nothing")
     db.exec("UPDATE private_gallery_state SET lease='two'; UPDATE private_gallery_queue SET done=1 WHERE fid='new';")
-    assert.equal(finish.run(2000,"s","two").changes,1)
+    assert.equal(finish.run(2000,"","","s","two").changes,1)
+    assert.equal(state().stats_dirty,",2026-11")
     assert.equal(state().done,1);assert.equal(state().completed_at,2000);assert.equal(state().last_full_pages,845);assert.equal(state().last_full_dirs,2)
     const p=db.prepare(galleryProgressSql).get("s",1)!
     assert.equal(p.directories,2);assert.equal(p.directories_done,2);assert.equal(p.recent_checked,1)
     db.exec("UPDATE private_gallery_state SET epoch=2,done=0,pages=0,lease='three';INSERT INTO private_gallery_queue VALUES('s',2,'root',0,0)")
-    finish.run(3000,"s","three")
+    finish.run(3000,"","","s","three")
     assert.equal(state().completed_at,2000);assert.equal(state().last_full_pages,845);assert.equal(state().last_full_dirs,2)
   }finally{db.close()}
 })

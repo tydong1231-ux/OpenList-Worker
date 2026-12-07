@@ -28,10 +28,16 @@ const stateLaneColumns=["recent_pages INTEGER NOT NULL DEFAULT 0","recent_at INT
 const S="private_gallery_state", Q="private_gallery_queue", I="private_gallery_items", B="private_gallery_budget"
 const A="private_gallery_stats", R="private_gallery_read_budget"
 const STATS_INTERVAL=2*HOUR, HEAVY_READ_BUDGET=500000
+// Months whose totals may have changed since the last stats refresh, as
+// ",YYYY-MM" entries appended in the same guarded batch as the media writes, so
+// a refresh recounts only those months. "*" (the column default, and what an
+// overflow collapses to) means "unknown: recount everything".
+const STATS_DIRTY_CAP=1024, STATS_MONTHS_MAX=48
+const appendDirty="stats_dirty=CASE WHEN length(stats_dirty)+length(?)>"+STATS_DIRTY_CAP+" THEN '*' ELSE stats_dirty||? END"
 const statsSchema="CREATE TABLE IF NOT EXISTS "+A+" (scope TEXT PRIMARY KEY, signature TEXT NOT NULL, updated_at INTEGER NOT NULL, payload TEXT NOT NULL)"
 const readBudgetSchema="CREATE TABLE IF NOT EXISTS "+R+" (day TEXT PRIMARY KEY, units INTEGER NOT NULL)"
 const schema = [
-  "CREATE TABLE IF NOT EXISTS "+S+" (scope TEXT PRIMARY KEY, epoch INTEGER NOT NULL DEFAULT 1, pages INTEGER NOT NULL DEFAULT 0, done INTEGER NOT NULL DEFAULT 0, day TEXT NOT NULL DEFAULT '', day_pages INTEGER NOT NULL DEFAULT 0, lease TEXT NOT NULL DEFAULT '', lease_until INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '', completed_at INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 0, recent_pages INTEGER NOT NULL DEFAULT 0, recent_at INTEGER NOT NULL DEFAULT 0, last_full_pages INTEGER NOT NULL DEFAULT 0, last_full_dirs INTEGER NOT NULL DEFAULT 0)",
+  "CREATE TABLE IF NOT EXISTS "+S+" (scope TEXT PRIMARY KEY, epoch INTEGER NOT NULL DEFAULT 1, pages INTEGER NOT NULL DEFAULT 0, done INTEGER NOT NULL DEFAULT 0, day TEXT NOT NULL DEFAULT '', day_pages INTEGER NOT NULL DEFAULT 0, lease TEXT NOT NULL DEFAULT '', lease_until INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '', completed_at INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 0, recent_pages INTEGER NOT NULL DEFAULT 0, recent_at INTEGER NOT NULL DEFAULT 0, last_full_pages INTEGER NOT NULL DEFAULT 0, last_full_dirs INTEGER NOT NULL DEFAULT 0, stats_dirty TEXT NOT NULL DEFAULT '*')",
   "CREATE TABLE IF NOT EXISTS "+Q+" (scope TEXT NOT NULL, epoch INTEGER NOT NULL, fid TEXT NOT NULL, path TEXT NOT NULL, depth INTEGER NOT NULL, page INTEGER NOT NULL DEFAULT 0, done INTEGER NOT NULL DEFAULT 0, next_check INTEGER NOT NULL DEFAULT 0, recent_page INTEGER NOT NULL DEFAULT 0, checked_at INTEGER NOT NULL DEFAULT 0, recent_due INTEGER NOT NULL DEFAULT 0, failures INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(scope,epoch,fid))",
   "CREATE INDEX IF NOT EXISTS private_gallery_queue_next ON "+Q+"(scope,epoch,done,depth,fid)",
   "CREATE TABLE IF NOT EXISTS "+I+" (scope TEXT NOT NULL, epoch INTEGER NOT NULL, fid TEXT NOT NULL, full_path TEXT NOT NULL, folder TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL, day TEXT NOT NULL, date_source TEXT NOT NULL, size INTEGER NOT NULL, tag TEXT NOT NULL, thumb_enc TEXT NOT NULL, shuffle INTEGER NOT NULL, source_updated TEXT NOT NULL DEFAULT '', thumb_checked INTEGER NOT NULL DEFAULT 0, duration_seconds REAL NOT NULL DEFAULT 0, PRIMARY KEY(scope,fid))",
@@ -79,8 +85,9 @@ export const galleryLaneTaskCas=galleryTaskCas.slice(0,-1)+" AND recent_due=? AN
 const unfinished="EXISTS (SELECT 1 FROM "+Q+" q WHERE q.scope="+S+".scope AND q.epoch="+S+".epoch AND q.done=0)"
 // Receipt is committed in the SAME guarded batch as the last full queue page.
 // Only this path can set done or record completion; a recent scan cannot.
-const completeFull=(pages:string,error:string)=>"UPDATE "+S+" SET pages="+pages+",done=CASE WHEN "+unfinished+" THEN 0 ELSE 1 END,completed_at=CASE WHEN "+unfinished+" THEN completed_at ELSE ? END,last_full_pages=CASE WHEN "+unfinished+" THEN last_full_pages ELSE "+pages+" END,last_full_dirs=CASE WHEN "+unfinished+" THEN last_full_dirs ELSE (SELECT COUNT(*) FROM "+Q+" q WHERE q.scope="+S+".scope AND q.epoch="+S+".epoch) END,lease='',lease_until=0,error="+error+" WHERE scope=? AND lease=?"
-export const galleryCompleteFullSql=completeFull("pages+1","''")
+const completeFull=(pages:string,error:string,dirty=false)=>"UPDATE "+S+" SET pages="+pages+",done=CASE WHEN "+unfinished+" THEN 0 ELSE 1 END,completed_at=CASE WHEN "+unfinished+" THEN completed_at ELSE ? END,last_full_pages=CASE WHEN "+unfinished+" THEN last_full_pages ELSE "+pages+" END,last_full_dirs=CASE WHEN "+unfinished+" THEN last_full_dirs ELSE (SELECT COUNT(*) FROM "+Q+" q WHERE q.scope="+S+".scope AND q.epoch="+S+".epoch) END,lease='',lease_until=0,error="+error+(dirty?","+appendDirty:"")+" WHERE scope=? AND lease=?"
+// Parameters: completed_at, dirty months (twice), scope, lease.
+export const galleryCompleteFullSql=completeFull("pages+1","''",true)
 // Parking the last open folder (done=2) finishes the pass the same way, without
 // counting a page. Parameters: completed_at, error, scope, lease.
 export const galleryParkFullSql=completeFull("pages","?")
@@ -173,6 +180,9 @@ async function ensure(g:GalleryCtx) {
     for(const [table,cols] of additions)await addColumns(g.db,table,cols)
     state=await getState(g)
   }
+  // Incremental stats need the dirty-month list; "*" makes the first refresh
+  // after the upgrade a complete recount.
+  if(state&&state.stats_dirty===undefined){await addColumns(g.db,S,["stats_dirty TEXT NOT NULL DEFAULT '*'"]);state=await getState(g)}
   if(state&&!state.done&&Number(state.pages)===0&&!(await first(g.db,"SELECT 1 FROM "+Q+" WHERE scope=? AND epoch=? AND fid='0'",g.scope,state.epoch)))await query(g.db,"INSERT OR IGNORE INTO "+Q+"(scope,epoch,fid,path,depth) VALUES(?,?,'0',?,0)",g.scope,state.epoch,GALLERY_ROOT).run()
   return state
 }
@@ -265,7 +275,7 @@ async function scanStep(g:GalleryCtx,preferRecent=false,manual=false) {
     // D1 bound parameters <100; two indexed lookups for a full 100-record page.
     for(let i=0;i<fids.length;i+=90){const ids=fids.slice(i,i+90);for(const x of await rows(g.db,"SELECT fid,epoch,full_path,folder,name,kind,day,date_source,size,tag,source_updated,thumb_checked,duration_seconds,CASE WHEN thumb_enc<>'' THEN 1 ELSE 0 END AS has_thumb FROM "+I+" WHERE scope=? AND fid IN ("+ids.map(()=>"?").join(",")+")",g.scope,...ids))old.set(x.fid,x)}
     const key=await deriveConfigEncryptionKey("private-gallery-v1:"+g.secret)
-    const children:any[][]=[],media:any[][]=[],unchanged:string[]=[]
+    const children:any[][]=[],media:any[][]=[],unchanged:string[]=[],marks=new Set<string>(),visible=visibleEpoch(s)
     let changes=0,newFolders=0
     const found=await Promise.all(result.files.map(async(f:any)=>{
       if(!safeName(f.filename)||!safeFid(f.fid))return null
@@ -278,18 +288,19 @@ async function scanStep(g:GalleryCtx,preferRecent=false,manual=false) {
       const duration=kind==="video"?(mediaDurationSeconds(f)||Number(prev?.duration_seconds)||0):0
       const same=!!prev&&prev.full_path===path&&prev.kind===kind&&prev.day===date.day&&prev.date_source===date.date_source&&Number(prev.size)===sz&&prev.tag===tag&&prev.source_updated===updated&&Number(prev.duration_seconds||0)===duration
       const refreshThumb=!prev||!same||(!prev.has_thumb&&!!thumb)||(!!thumb&&now-Number(prev.thumb_checked||0)>=THUMB_REFRESH_MS)
-      if(same&&!refreshThumb)return {same:f.fid,epoch:Number(prev.epoch)}
+      if(same&&!refreshThumb)return {same:f.fid,epoch:Number(prev.epoch),day:String(prev.day)}
       // New and refreshed rows use the compact form; thumbnails are re-encrypted
       // weekly (THUMB_REFRESH_MS), so older hex rows convert without extra writes.
       const encrypted=thumb?await encryptCompactValue(thumb,key):""
-      return {changed:!same,media:[g.scope,s.epoch,f.fid,path,task.path,f.filename,kind,date.day,date.date_source,sz,tag,encrypted,stableHash(f.fid),updated,now,duration]}
+      return {changed:!same,months:galleryStatsMonths(prev,date.day,kind,tag,visible),media:[g.scope,s.epoch,f.fid,path,task.path,f.filename,kind,date.day,date.date_source,sz,tag,encrypted,stableHash(f.fid),updated,now,duration]}
     }))
     const dirs=found.filter(x=>x?.dir).map(x=>x!.dir!)
     if(recent&&dirs.length){
       const ids=dirs.map(x=>String(x[2]))
       for(let i=0;i<ids.length;i+=90){const part=ids.slice(i,i+90);const known=await rows(g.db,"SELECT fid,path FROM "+Q+" WHERE scope=? AND epoch=? AND fid IN ("+part.map(()=>"?").join(",")+")",g.scope,s.epoch,...part);newFolders+=part.length-known.length;const map=new Map(known.map(x=>[x.fid,x.path]));newFolders+=dirs.filter(x=>part.includes(String(x[2]))&&map.has(x[2])&&map.get(x[2])!==x[3]).length}
     }
-    for(const v of found){if(v?.dir&&Number(task.depth)<24)children.push(recent?[...v.dir,s.done?1:0,-1]:v.dir);if(v?.media){media.push(v.media);if(v.changed)changes++}if(v?.same&&v.epoch!==Number(s.epoch)){unchanged.push(v.same);if(recent)changes++}}
+    for(const v of found){if(v?.dir&&Number(task.depth)<24)children.push(recent?[...v.dir,s.done?1:0,-1]:v.dir);if(v?.media){media.push(v.media);if(v.changed)changes++;for(const m of v.months)marks.add(m)}if(v?.same&&v.epoch!==Number(s.epoch)){unchanged.push(v.same);if(recent)changes++;if(Number(v.epoch)<visible)marks.add(String(v.day).slice(0,7))}}
+    const dirty=marks.size?","+[...marks].join(","):""
     // A recent first page with no changed items is the stopping boundary, not
     // proof of completeness: the weekly full pass still checks older pages.
     const finished=result.done||(recent&&changes===0&&newFolders===0)
@@ -303,10 +314,10 @@ async function scanStep(g:GalleryCtx,preferRecent=false,manual=false) {
     for(let i=0;i<unchanged.length;i+=85){const ids=unchanged.slice(i,i+85);batch.push(query(g.db,"UPDATE "+I+" SET epoch=? WHERE scope=? AND fid IN ("+ids.map(()=>"?").join(",")+") AND "+guard,s.epoch,g.scope,...ids,g.scope,lease))}
     if(recent){
       batch.push(query(g.db,"UPDATE "+Q+" SET recent_page=?,recent_due=?,checked_at=?,failures=0,next_check=0,done=CASE WHEN done=2 THEN ? ELSE done END WHERE scope=? AND epoch=? AND fid=? AND "+guard,finished?0:page+1,finished?due:0,finished?now:Number(task.checked_at||0),s.done?1:0,g.scope,s.epoch,task.fid,g.scope,lease))
-      batch.push(query(g.db,"UPDATE "+S+" SET revision=revision+?,recent_pages=recent_pages+1,recent_at=?,lease='',lease_until=0,error='' WHERE scope=? AND lease=?",media.length||unchanged.length||newFolders?1:0,now,g.scope,lease))
+      batch.push(query(g.db,"UPDATE "+S+" SET revision=revision+?,recent_pages=recent_pages+1,recent_at=?,lease='',lease_until=0,error='',"+appendDirty+" WHERE scope=? AND lease=?",media.length||unchanged.length||newFolders?1:0,now,dirty,dirty,g.scope,lease))
     }else{
       batch.push(query(g.db,"UPDATE "+Q+" SET page=?,done=?,next_check=?,failures=0 WHERE scope=? AND epoch=? AND fid=? AND "+guard,page+1,result.done?1:0,0,g.scope,s.epoch,task.fid,g.scope,lease))
-      batch.push(query(g.db,galleryCompleteFullSql,now,g.scope,lease))
+      batch.push(query(g.db,galleryCompleteFullSql,now,dirty,dirty,g.scope,lease))
     }
     stage="write"
     const results=await g.db.batch(batch)
@@ -391,7 +402,7 @@ export async function runGalleryCron(env:any,scheduledTime:number) {
   const result=await scanStep(g,recentSlot)
   if(result.worked)console.log("[GalleryCron] indexed page",{lane:result.recent?"recent":"full",pages:result.pages,recent_pages:result.recent_pages,found:result.found||0,done:result.done})
   // Stats are generated only by scheduled work, never by a page view.
-  if(regular){const state=await getState(g);if(state)await refreshGalleryStats(g,state)}
+  if(regular)await refreshGalleryStats(g)
 }
 async function serialize(c:any,g:GalleryCtx,items:IndexedMedia[],epoch?:number) {
   const visible=items.filter(f=>g.allowed(f.full_path))
@@ -427,17 +438,80 @@ async function readGalleryStats(g:GalleryCtx):Promise<GalleryStats|null>{
   try{return await first(g.db,"SELECT signature,updated_at,payload FROM "+A+" WHERE scope=?",g.scope)||null}
   catch(e){if(missingTable(e))return null;throw e}
 }
-export const galleryStatsRefreshSql="INSERT INTO "+A+"(scope,signature,updated_at,payload) SELECT ?,?,?,COALESCE((SELECT json_group_array(json_object('month',month,'kind',kind,'n',n,'tagged',tagged)) FROM (SELECT substr(day,1,7) AS month,kind,COUNT(*) AS n,COALESCE(SUM(CASE WHEN tag<>'' THEN 1 ELSE 0 END),0) AS tagged FROM "+I+" WHERE scope=? AND epoch>=? GROUP BY month,kind ORDER BY month DESC)),'[]') WHERE NOT EXISTS (SELECT 1 FROM "+A+" WHERE scope=? AND (signature=? OR updated_at>?)) ON CONFLICT(scope) DO UPDATE SET signature=excluded.signature,updated_at=excluded.updated_at,payload=excluded.payload"
-// One atomic SQL statement checks the durable freshness fence before doing
-// the aggregate. Concurrent ticks cannot both publish the same refresh.
-async function refreshGalleryStats(g:GalleryCtx,s:any){
-  const now=Date.now(),signature=[s.epoch,s.pages,s.done,s.revision].join(":")
-  const previous=await readGalleryStats(g)
-  if(previous&&(previous.signature===signature||now-Number(previous.updated_at)<STATS_INTERVAL))return
-  if(!previous)await g.db.prepare(statsSchema).run()
-  const sql=galleryStatsRefreshSql
-  const result=await query(g.db,sql,g.scope,signature,now,g.scope,visibleEpoch(s),g.scope,signature,now-STATS_INTERVAL).run()
-  console.log("[GalleryStats] refreshed",{rows_read:result?.meta?.rows_read||0,rows_written:result?.meta?.rows_written||0})
+// The stats row is exactly as read, or still absent. updated_at strictly
+// increases on every write, so (signature, updated_at) is a version.
+const statsUnchanged="(SELECT signature FROM "+A+" WHERE scope=?) IS ? AND (SELECT updated_at FROM "+A+" WHERE scope=?) IS ?"
+const statsGroups=(where:string)=>"SELECT substr(i.day,1,7) AS month,i.kind AS kind,COUNT(*) AS n,COALESCE(SUM(CASE WHEN i.tag<>'' THEN 1 ELSE 0 END),0) AS tagged FROM "+where+" GROUP BY month,i.kind"
+// Full recount. Parameters: scope, signature, updated_at, scope, visible epoch,
+// then the version read (scope, signature, scope, updated_at; null if absent).
+export const galleryStatsRefreshSql="INSERT INTO "+A+"(scope,signature,updated_at,payload) SELECT ?,?,?,COALESCE((SELECT json_group_array(json_object('month',month,'kind',kind,'n',n,'tagged',tagged)) FROM ("+statsGroups(I+" i WHERE i.scope=? AND i.epoch>=?")+" ORDER BY month DESC)),'[]') WHERE "+statsUnchanged+" ON CONFLICT(scope) DO UPDATE SET signature=excluded.signature,updated_at=excluded.updated_at,payload=excluded.payload"
+// Recount of the given months only: one bounded range of the stream index per
+// month (days are YYYY-MM-DD, so "YYYY-MM-00".."YYYY-MM-99" is exactly a month).
+export function galleryStatsMonthsSql(n:number){
+  if(!Number.isInteger(n)||n<1||n>STATS_MONTHS_MAX)throw Error("GALLERY_STATS_MONTHS")
+  return "WITH m(lo,hi) AS (VALUES "+valuesSql(n,2)+") "+statsGroups("m CROSS JOIN "+I+" i INDEXED BY private_gallery_stream WHERE i.scope=? AND i.day BETWEEN m.lo AND m.hi AND +i.epoch>=?")
+}
+export const galleryStatsMergeSql="UPDATE "+A+" SET signature=?,updated_at=?,payload=? WHERE scope=? AND signature=? AND updated_at=?"
+// Removes exactly the dirty entries this refresh read; months appended since
+// stay for the next one. First in the refresh batch, with the same version
+// check as the write after it, so the two take effect together or not at all.
+export const galleryStatsClearSql="UPDATE "+S+" SET stats_dirty=substr(stats_dirty,length(?)+1) WHERE scope=? AND substr(stats_dirty,1,length(?))=? AND "+statsUnchanged
+// Months whose totals an upsert of this row can change: its new month and, if
+// the old row was visible, its old one. None when month, kind and tagged-ness
+// are all unchanged on an already visible row.
+export function galleryStatsMonths(prev:any,day:string,kind:string,tag:string,visible:number):string[]{
+  const month=String(day).slice(0,7)
+  if(!prev||!(Number(prev.epoch)>=visible))return [month]
+  const was=String(prev.day).slice(0,7)
+  if(was===month&&prev.kind===kind&&(String(prev.tag||"")!=="")===(tag!==""))return []
+  return was===month?[month]:[month,was]
+}
+export function mergeGalleryStats(previous:any[],months:string[],fresh:any[]){
+  const dirty=new Set(months),row=(m:any)=>({month:String(m.month),kind:String(m.kind),n:Number(m.n),tagged:Number(m.tagged)})
+  return previous.filter(m=>!dirty.has(String(m.month))).map(row).concat(fresh.map(row))
+    .sort((a,b)=>a.month<b.month?1:a.month>b.month?-1:a.kind<b.kind?-1:a.kind>b.kind?1:0)
+}
+// State and stats row in ONE read, so the dirty list, the signature and the
+// version checked at publish time all describe the same moment.
+const statsSnapshotSql="SELECT s.*,a.signature AS stats_signature,a.updated_at AS stats_updated_at,a.payload AS stats_payload FROM "+S+" s LEFT JOIN "+A+" a ON a.scope=s.scope WHERE s.scope=?"
+// Visible epoch a stored signature (epoch:pages:done:revision) was taken at.
+const signatureBasis=(signature:string)=>{const [epoch,,done]=String(signature).split(":");return visibleEpoch({epoch:Number(epoch),done:Number(done)})}
+// Each refresh writes only if the stats row is still the version it read, so
+// concurrent ticks cannot both publish, and the dirty months are cleared in
+// the same batch. Months dirtied since the last refresh are recounted alone
+// while the visible epoch is unchanged; a new epoch, an unknown dirty list or
+// a recount touching most of the library falls back to the full GROUP BY,
+// still at most once per STATS_INTERVAL.
+export async function refreshGalleryStats(g:Pick<GalleryCtx,"db"|"scope">){
+  let s:any
+  try{s=await first(g.db,statsSnapshotSql,g.scope)}
+  catch(e){if(!missingTable(e))throw e;await g.db.prepare(statsSchema).run();s=await first(g.db,statsSnapshotSql,g.scope)}
+  if(!s)return
+  const now=Date.now(),signature=[s.epoch,s.pages,s.done,s.revision].join(":"),visible=visibleEpoch(s)
+  const previous:GalleryStats|null=s.stats_signature==null?null:{signature:String(s.stats_signature),updated_at:Number(s.stats_updated_at),payload:String(s.stats_payload)}
+  if(previous&&previous.signature===signature)return
+  // Undefined only before the column exists: nothing to clear then either.
+  const dirty:string|undefined=typeof s.stats_dirty==="string"?s.stats_dirty:undefined
+  const months=[...new Set(String(dirty||"").split(",").filter(Boolean))]
+  let old:any[]|null=null
+  try{const v=JSON.parse(previous?.payload||"");if(Array.isArray(v))old=v}catch{}
+  let partial=!!old&&!!previous&&dirty!==undefined&&!dirty.startsWith("*")&&months.length<=STATS_MONTHS_MAX&&months.every(m=>/^\d{4}-\d{2}$/.test(m))&&signatureBasis(previous.signature)===visible
+  if(partial){
+    const count=(list:any[])=>list.reduce((n,m)=>n+Number(m.n||0),0)
+    partial=count(old!.filter(m=>months.includes(String(m.month))))*2<=count(old!)
+  }
+  if(!partial&&previous&&now-Number(previous.updated_at)<STATS_INTERVAL)return
+  const prevSig=previous?String(previous.signature):null,prevAt=previous?Number(previous.updated_at):null
+  const at=Math.max(now,(prevAt??0)+1),version=[g.scope,prevSig,g.scope,prevAt]
+  const batch=dirty?[query(g.db,galleryStatsClearSql,dirty,g.scope,dirty,dirty,...version)]:[]
+  let read=0
+  if(partial){
+    const fresh=months.length?await query(g.db,galleryStatsMonthsSql(months.length),...months.flatMap(m=>[m+"-00",m+"-99"]),g.scope,visible).all():null
+    read=Number(fresh?.meta?.rows_read||0)
+    batch.push(query(g.db,galleryStatsMergeSql,signature,at,JSON.stringify(mergeGalleryStats(old!,months,fresh?.results||[])),g.scope,prevSig,prevAt))
+  }else batch.push(query(g.db,galleryStatsRefreshSql,g.scope,signature,at,g.scope,visible,...version))
+  const results=await g.db.batch(batch),meta=results[results.length-1]?.meta
+  console.log("[GalleryStats] refreshed",{mode:partial?"months":"full",months:months.length,rows_read:read+Number(meta?.rows_read||0),rows_written:results.reduce((n:number,r:any)=>n+Number(r?.meta?.rows_written||0),0),published:!!meta?.changes})
 }
 function decodeStats(s:GalleryStats|null):any[]{
   try{const value=JSON.parse(s?.payload||"[]");return Array.isArray(value)?value:[]}catch{return []}

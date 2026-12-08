@@ -439,6 +439,8 @@ export async function runGalleryCron(env:any,scheduledTime:number) {
   if(result.worked&&"recent" in result)console.log("[GalleryCron] indexed page",{lane:result.recent?"recent":"full",pages:result.pages,recent_pages:result.recent_pages,found:result.found||0,done:result.done})
   // Stats are generated only by scheduled work, never by a page view.
   if(regular)await refreshGalleryStats(g)
+  // After this invocation's scan step, so it never overlaps its read-then-write.
+  await collectGalleryGarbage(g)
 }
 async function serialize(c:any,g:GalleryCtx,items:IndexedMedia[],epoch?:number) {
   const visible=items.filter(f=>g.allowed(f.full_path))
@@ -815,4 +817,87 @@ galleryMemoryRouter.get("/timeline",async(c)=>{
     return ok(c,{items:await serialize(c,g,page,visibleEpoch(s)),next:items.length>PAGE_SIZE&&last?{key:plan.key(last),fid:last.fid}:null,epoch:Number(s.epoch)})
   }catch(e){return galleryFailure(c,e,"暂时无法读取照片，请稍后重试。")}
 })
+
+// ---------------------------------------------------------------------------
+// Garbage collection (audit invariant I-6: D1 rows stay O(current files)).
+//
+// Nothing else ever deletes from the gallery tables, so without this the
+// database only grows: a pass leaves the files it no longer saw at an older
+// epoch, every pass leaves a full copy of the previous queue, and a change of
+// the access list or mount leaves a whole stale scope behind.
+//
+// Only rows no reader can see are removed:
+// - items and queue rows of the current scope below its visible epoch, which
+//   only ever rises (a pass bumps epoch and clears done, then sets done);
+// - every row of another scope whose last scan step ("day", set by each claim)
+//   is more than GALLERY_GC_STALE_DAYS old, then its stats and state;
+// - budget rows older than GALLERY_GC_KEEP_DAYS.
+// Each statement re-checks its condition when it runs and skips a scope whose
+// scan lease is held, so it cannot race a scan step's read-then-write. It runs
+// after the scan step of the same invocation, deletes a bounded number of rows
+// per tick and charges D1's own row counts to the daily write budget, and it
+// stops for the day once half the budget is spent, so indexing keeps priority.
+export const GALLERY_GC_ROWS=500, GALLERY_GC_STALE_DAYS=30, GALLERY_GC_KEEP_DAYS=60, GALLERY_GC_WRITE_LIMIT=DAILY_WRITE_BUDGET/2
+const gcVisible="(SELECT max(1,epoch-(CASE WHEN done THEN 0 ELSE 1 END)) FROM "+S+" WHERE scope=?)"
+const gcIdle="NOT EXISTS(SELECT 1 FROM "+S+" WHERE scope=? AND lease<>'' AND lease_until>?)"
+const gcStale="(SELECT day FROM "+S+" WHERE scope=?) BETWEEN '0' AND ?"
+// Params: scope, scope (visible epoch), limit, scope, now (lease).
+export const galleryGcItemsSql="DELETE FROM "+I+" WHERE rowid IN (SELECT rowid FROM "+I+" INDEXED BY private_gallery_shuffle WHERE scope=? AND epoch<"+gcVisible+" LIMIT ?) AND "+gcIdle
+export const galleryGcQueueSql="DELETE FROM "+Q+" WHERE rowid IN (SELECT rowid FROM "+Q+" INDEXED BY private_gallery_queue_next WHERE scope=? AND epoch<"+gcVisible+" LIMIT ?) AND "+gcIdle
+// Params: current scope, cutoff day, now (lease).
+export const galleryGcStaleScopeSql="SELECT scope FROM "+S+" WHERE scope<>? AND day BETWEEN '0' AND ? AND NOT (lease<>'' AND lease_until>?) ORDER BY day,scope LIMIT 1"
+// Params: stale, limit, stale, cutoff, stale, now.
+export const galleryGcStaleItemsSql="DELETE FROM "+I+" WHERE rowid IN (SELECT rowid FROM "+I+" WHERE scope=? LIMIT ?) AND "+gcStale+" AND "+gcIdle
+export const galleryGcStaleQueueSql="DELETE FROM "+Q+" WHERE rowid IN (SELECT rowid FROM "+Q+" WHERE scope=? LIMIT ?) AND "+gcStale+" AND "+gcIdle
+// Params: stale, stale, cutoff, stale, now, stale, stale. Only once the scope holds no rows.
+const gcEmpty="NOT EXISTS(SELECT 1 FROM "+I+" WHERE scope=?) AND NOT EXISTS(SELECT 1 FROM "+Q+" WHERE scope=?)"
+export const galleryGcStaleStatsSql="DELETE FROM "+A+" WHERE scope=? AND "+gcStale+" AND "+gcIdle+" AND "+gcEmpty
+export const galleryGcStaleStateSql="DELETE FROM "+S+" WHERE scope=? AND "+gcStale+" AND "+gcIdle+" AND "+gcEmpty
+const utcDayBefore=(now:number,days:number)=>new Date(now-days*24*HOUR).toISOString().slice(0,10)
+const rowsWritten=(r:any)=>{const n=Number(r?.meta?.rows_written);return Number.isFinite(n)&&n>0?n:0}
+
+export async function collectGalleryGarbage(g:Pick<GalleryCtx,"db"|"scope">,now=Date.now(),limit=GALLERY_GC_ROWS){
+  const day=utcDay(),db=g.db
+  try{
+    const budget=await first(db,"SELECT write_units FROM "+B+" WHERE day=?",day)
+    if(Number(budget?.write_units||0)>GALLERY_GC_WRITE_LIMIT)return null
+    const cutoff=utcDayBefore(now,GALLERY_GC_STALE_DAYS)
+    const stale=(await first(db,galleryGcStaleScopeSql,g.scope,cutoff,now))?.scope as string|undefined
+    const statements=[
+      query(db,galleryGcItemsSql,g.scope,g.scope,limit,g.scope,now),
+      query(db,galleryGcQueueSql,g.scope,g.scope,limit,g.scope,now),
+      query(db,"DELETE FROM "+B+" WHERE day<?",utcDayBefore(now,GALLERY_GC_KEEP_DAYS)),
+    ]
+    if(stale){
+      const guard=[stale,limit,stale,cutoff,stale,now]
+      statements.push(query(db,galleryGcStaleItemsSql,...guard),query(db,galleryGcStaleQueueSql,...guard))
+    }
+    const results=await db.batch(statements)
+    const changes=results.map((r:any)=>Number(r?.meta?.changes||0))
+    let written=results.reduce((a:number,r:any)=>a+rowsWritten(r),0)
+    // Side tables that may not exist on every installation; a stale scope's
+    // state row goes last, because the other conditions read its "day".
+    let staleDone=false
+    const tail:[string,...any[]][]=[["DELETE FROM "+R+" WHERE day<?",utcDayBefore(now,GALLERY_GC_KEEP_DAYS)]]
+    if(stale){
+      const guard=[stale,stale,cutoff,stale,now,stale,stale]
+      tail.push(["DELETE FROM "+TP+" WHERE scope=? AND "+gcStale+" AND "+gcIdle+" AND "+gcEmpty,...guard],[galleryGcStaleStatsSql,...guard],[galleryGcStaleStateSql,...guard])
+    }
+    for(const [i,sql] of tail.entries()){
+      try{
+        const r=await query(db,...sql).run()
+        written+=rowsWritten(r)
+        if(stale&&i===tail.length-1)staleDone=Number(r?.meta?.changes||0)>0
+      }catch(e){if(!missingTable(e))throw e}
+    }
+    if(written>0)await query(db,"INSERT INTO "+B+"(day,pages,write_units) VALUES(?,0,?) ON CONFLICT(day) DO UPDATE SET write_units=write_units+excluded.write_units",day,written).run()
+    const removed={items:changes[0],queue:changes[1],budget_days:changes[2],stale_scope:stale?stale.slice(0,8):"",stale_items:changes[3]||0,stale_queue:changes[4]||0,stale_done:staleDone,rows_written:written}
+    if(removed.items||removed.queue||removed.stale_items||removed.stale_queue||removed.stale_done)console.log("[GalleryGC] removed",removed)
+    return removed
+  }catch(e){
+    if(missingTable(e))return null
+    console.warn("[GalleryGC] skipped",String((e as any)?.message||e).slice(0,200))
+    return null
+  }
+}
 export { schema as gallerySchema }

@@ -7,6 +7,7 @@ import { getDisableIndex } from "../internal/driver/storageopts"
 import { getUserFromContext, getJwtSecret } from "./middlewares"
 import { deriveConfigEncryptionKey, encryptCompactValue, decryptCompactValue, sha256 } from "../pkg/crypto"
 import { assertSafeUrl, getTrustedHosts } from "../pkg/http"
+import { parseGalleryExcludes, compileGalleryExcludes } from "./gallery-exclude"
 import { GALLERY_ROOT, safeName, safeFid, mediaKind, mediaDate, mediaTags, safeThumb, stableHash, buildMemoryGroups, liveStillStem, chooseLivePair, mediaDurationSeconds, galleryErrorCode, type IndexedMedia } from "./gallery-memory-model"
 
 export const galleryMemoryRouter = new Hono()
@@ -28,6 +29,10 @@ const stateLaneColumns=["recent_pages INTEGER NOT NULL DEFAULT 0","recent_at INT
 const S="private_gallery_state", Q="private_gallery_queue", I="private_gallery_items", B="private_gallery_budget"
 const A="private_gallery_stats", R="private_gallery_read_budget"
 const STATS_INTERVAL=2*HOUR, HEAVY_READ_BUDGET=500000
+// Owner settings shared by every scope: "exclude" holds the 「排除目录」 rules,
+// "exclude_sweep" the progress of removing rows those rules already cover.
+const X="private_gallery_settings"
+const settingsSchema="CREATE TABLE IF NOT EXISTS "+X+" (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL)"
 // Months whose totals may have changed since the last stats refresh, as
 // ",YYYY-MM" entries appended in the same guarded batch as the media writes, so
 // a refresh recounts only those months. "*" (the column default, and what an
@@ -119,6 +124,10 @@ export const galleryCompleteFullSql=completeFull("pages+1","''",true)
 // Parking the last open folder (done=2) finishes the pass the same way, without
 // counting a page. Parameters: completed_at, error, scope, lease.
 export const galleryParkFullSql=completeFull("pages","?")
+// A pass whose last open folders an exclude rule dropped has no page left to
+// commit its receipt; with no open folder and no lease it is finished here.
+// Parameters: completed_at, scope, epoch, now.
+export const galleryFinishFullSql="UPDATE "+S+" SET done=1,completed_at=?,last_full_pages=pages,last_full_dirs=(SELECT COUNT(*) FROM "+Q+" q WHERE q.scope="+S+".scope AND q.epoch="+S+".epoch) WHERE scope=? AND epoch=? AND done=0 AND pages>0 AND NOT "+unfinished+" AND (lease='' OR lease_until<?)"
 export const galleryProgressSql="SELECT COUNT(*) AS directories,COALESCE(SUM(CASE WHEN done=1 THEN 1 ELSE 0 END),0) AS directories_done,COALESCE(SUM(CASE WHEN done=2 THEN 1 ELSE 0 END),0) AS directories_skipped,COALESCE(SUM(CASE WHEN checked_at>0 THEN 1 ELSE 0 END),0) AS recent_checked FROM "+Q+" WHERE scope=? AND epoch=?"
 export function galleryPrefersRecent(scheduledTime:number){return new Date(scheduledTime).getUTCMinutes()%15===0}
 export function galleryLaneBudget(recent:boolean){return recent?DAILY_WRITE_BUDGET:FULL_WRITE_LIMIT}
@@ -149,10 +158,17 @@ async function contextForOwner(env:any,user:any) {
   const blocked=(config.metas||[]).filter((m:any)=>String(m.password||"").trim()||String(m.hide||"").trim()||m.read_users?.length).map((m:any)=>norm(m.path))
   const nested=(config.storages||[]).filter((s:any)=>!s.disabled&&norm(s.mount_path)!==GALLERY_ROOT&&under(norm(s.mount_path),GALLERY_ROOT)).map((s:any)=>norm(s.mount_path))
   const excluded=[...new Set([...blocked,...nested])].sort()
-  const allowed=(p:string)=>under(p,GALLERY_ROOT)&&!excluded.some(x=>under(p,x))
-  if(!allowed(GALLERY_ROOT)) return null
-  const {scope,binding}=await galleryScopeForMount(db,user.id,storage,GALLERY_ROOT,excluded)
-  return {db,storage,scope,binding,allowed,hasProtectedSubtree:excluded.some(p=>under(p,GALLERY_ROOT)),secret:await getJwtSecret({env})}
+  const inScope=(p:string)=>under(p,GALLERY_ROOT)&&!excluded.some(x=>under(p,x))
+  if(!inScope(GALLERY_ROOT)) return null
+  // The owner's 「排除目录」 rules hide folders without changing the scope.
+  const [{scope,binding},excludes]=await Promise.all([galleryScopeForMount(db,user.id,storage,GALLERY_ROOT,excluded),readGalleryExcludes(db)])
+  const ignored=compileGalleryExcludes(excludes.rules)
+  const allowed=(p:string)=>inScope(p)&&!ignored(p)
+  return {db,storage,scope,binding,allowed,ignored,excludes,hasProtectedSubtree:excluded.some(p=>under(p,GALLERY_ROOT)),secret:await getJwtSecret({env})}
+}
+async function readGalleryExcludes(db:any){
+  try{return parseGalleryExcludes((await first(db,"SELECT value FROM "+X+" WHERE key='exclude'"))?.value||"")}
+  catch(e){if(missingTable(e))return parseGalleryExcludes("");throw e}
 }
 type GalleryCtx=NonNullable<Awaited<ReturnType<typeof context>>>
 async function getState(g:GalleryCtx) {
@@ -272,7 +288,16 @@ async function scanStep(g:GalleryCtx,preferRecent=false,manual=false) {
   // the historical cursor instead. A capped full lane may still do recent work.
   if(!task&&recent&&fullAllowed&&!(manual&&preferRecent)){recent=false;task=await fullTask()}
   if(!task&&!recent&&!manualFull){recent=true;task=await recentTask()}
-  if(!task)return {...publicState(s),worked:false}
+  // A folder an exclude rule now covers is dropped with its subtree instead of
+  // claimed (the background sweep removes the rest of what it covers).
+  for(let n=0;task&&g.ignored(task.path)&&task.fid!=="0"&&n<8;n++){
+    await query(g.db,galleryDropFolderSql,g.scope,task.path,task.path+"/",task.path+"0").run()
+    task=recent?await recentTask():await fullTask()
+  }
+  if(!task||g.ignored(task.path)){
+    if(!s.done&&(await query(g.db,galleryFinishFullSql,now,g.scope,s.epoch,now).run())?.meta?.changes)s=await getState(g)
+    return {...publicState(s),worked:false}
+  }
   // Installations from before per-folder backoff gain the counter on first use.
   if(task.failures===undefined){await addColumns(g.db,Q,["failures INTEGER NOT NULL DEFAULT 0"]);task={...task,failures:0}}
   const failures=Number(task.failures||0)+1,retryCol=recent?"recent_due":"next_check"
@@ -408,18 +433,24 @@ export function shouldRunGalleryCron(scheduledTime:number,fullScan:boolean){
 export async function runGalleryCron(env:any,scheduledTime:number) {
   if(!shouldRunGalleryCron(scheduledTime,true)||!env?.DB)return
   const regular=new Date(scheduledTime).getUTCMinutes()%30===0,recentSlot=galleryPrefersRecent(scheduledTime)
+  let scan=true
   if(!recentSlot){
     try{
-      if(!(await first(env.DB,galleryNeedsFullSql,Date.now()-AUTO_REFRESH_MS)))return
-      const b=await first(env.DB,"SELECT write_units FROM "+B+" WHERE day=?",utcDay())
-      if(Number(b?.write_units||0)>DAILY_WRITE_BUDGET-PAGE_WRITE_RESERVE)return
+      if(!(await first(env.DB,galleryNeedsFullSql,Date.now()-AUTO_REFRESH_MS)))scan=false
+      else{
+        const b=await first(env.DB,"SELECT write_units FROM "+B+" WHERE day=?",utcDay())
+        if(Number(b?.write_units||0)>DAILY_WRITE_BUDGET-PAGE_WRITE_RESERVE)scan=false
+      }
     }catch(e){if(missingTable(e))return;throw e}
+    // A tick with no scan to do still advances a pending exclude sweep.
+    if(!scan&&!(await gallerySweepPending(env.DB)))return
   }
   const config=await getDb(env)
   const owner=(config.users||[]).find((u:any)=>Number(u.id)===1&&u.role===2&&!u.disabled&&norm(u.base_path)==="/")
   if(!owner)return
   const g=await contextForOwner(env,owner)
   if(!g)return
+  if(!scan){await sweepGalleryExcludes(g);return}
   // Pin an existing installation while its current credentials are still valid.
   // While not yet pinned, retry at each scheduled active tick (the first
   // successful pin makes all subsequent gallery identity checks D1-only).
@@ -439,7 +470,8 @@ export async function runGalleryCron(env:any,scheduledTime:number) {
   if(result.worked&&"recent" in result)console.log("[GalleryCron] indexed page",{lane:result.recent?"recent":"full",pages:result.pages,recent_pages:result.recent_pages,found:result.found||0,done:result.done})
   // Stats are generated only by scheduled work, never by a page view.
   if(regular)await refreshGalleryStats(g)
-  // After this invocation's scan step, so it never overlaps its read-then-write.
+  // After this invocation's scan step, so they never overlap its read-then-write.
+  await sweepGalleryExcludes(g)
   await collectGalleryGarbage(g)
 }
 async function serialize(c:any,g:GalleryCtx,items:IndexedMedia[],epoch?:number) {
@@ -589,17 +621,18 @@ galleryMemoryRouter.get("/feed",async(c)=>{
       readGalleryStats(g),
       first(g.db,galleryProgressSql,g.scope,s.epoch)
     ])
-    const anniversary=anniversaryParts.flat().slice(0,32)
+    const anniversary=anniversaryParts.flat().filter(f=>g.allowed(f.folder)).slice(0,32)
     const statsRevision=snapshot?g.scope.slice(0,16)+":"+snapshot.signature:""
     const months=snapshot&&c.req.query("stats_rev")!==statsRevision?decodeStats(snapshot):null
-    const groups=buildMemoryGroups(recent,after.concat(before),anniversary,seed)
+    const shown=(list:any[])=>list.filter(f=>g.allowed(f.folder)),latest=shown(recent)
+    const groups=buildMemoryGroups(latest,shown(after.concat(before)),anniversary,seed)
     // Homepage serializes only one cover per group. Other thumbnails and signed
     // file links are fetched lazily when the virtual memory folder is opened.
     const coverIds=groups.map(group=>group.items[0].fid)
     const covers=coverIds.length?await rowsByFids(g,minEpoch,coverIds):[]
     const coverMap=new Map((await serialize(c,g,covers,minEpoch)).map(f=>[f.id,f]))
     const cards=groups.map(group=>({id:group.id,title:group.title,subtitle:group.subtitle,count:group.items.length,ids:group.items.map(f=>f.fid),cover:coverMap.get(group.items[0].fid)||null}))
-    return ok(c,{...publicState(s),directories:Number(progress?.directories||0),directories_done:Number(progress?.directories_done||0),directories_skipped:Number(progress?.directories_skipped||0),recent_checked:Number(progress?.recent_checked||0),latest_day:recent[0]?.day||"",stats_revision:statsRevision,stats_ready:!!snapshot,total:months?months.reduce((n,m)=>n+Number(m.n||0),0):null,tagged:months?months.reduce((n,m)=>n+Number(m.tagged||0),0):null,months:months?months.map(m=>({month:m.month,kind:m.kind,count:Number(m.n)})):null,cards})
+    return ok(c,{...publicState(s),directories:Number(progress?.directories||0),directories_done:Number(progress?.directories_done||0),directories_skipped:Number(progress?.directories_skipped||0),recent_checked:Number(progress?.recent_checked||0),latest_day:latest[0]?.day||"",stats_revision:statsRevision,stats_ready:!!snapshot,total:months?months.reduce((n,m)=>n+Number(m.n||0),0):null,tagged:months?months.reduce((n,m)=>n+Number(m.tagged||0),0):null,months:months?months.map(m=>({month:m.month,kind:m.kind,count:Number(m.n)})):null,cards})
   }catch(e){return galleryFailure(c,e,"暂时无法读取相册索引，请稍后重试。")}
 })
 galleryMemoryRouter.post("/memory-items",async(c)=>{
@@ -900,4 +933,104 @@ export async function collectGalleryGarbage(g:Pick<GalleryCtx,"db"|"scope">,now=
     return null
   }
 }
-export { schema as gallerySchema }
+// ---------------------------------------------------------------------------
+// 「排除目录」 sweep. The rules hide covered rows from every read at once and
+// the scanner no longer lists them; this removes the rows already indexed:
+// the queue first (so the scanner stops visiting those folders), then the
+// media, then saved thumbnail plans. One rowid-ordered page per cron tick,
+// matched in JS, so each row is read once per rule change and no index on
+// paths is needed. Deleted visible media mark their months for the stats
+// recount. Charged to the shared write budget, with a higher ceiling than
+// scanning: removing unwanted rows is what the owner asked for first.
+export const GALLERY_EXCLUDE_SCAN=1500, GALLERY_EXCLUDE_WRITE_LIMIT=60000
+// Parameters: scope, folder, folder+"/", folder+"0" (the folder and its subtree).
+export const galleryDropFolderSql="DELETE FROM "+Q+" WHERE scope=? AND (path=? OR (path>=? AND path<?))"
+type GallerySweep={sig:string,scope:string,phase:"queue"|"items"|"plans"|"done",cursor:number,removed:number,started:number,finished:number}
+const sweepSig=(rules:readonly string[])=>String(stableHash(rules.join("\n")))+":"+rules.length
+const sweepUpsertSql="INSERT INTO "+X+"(key,value,updated_at) VALUES('exclude_sweep',?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at"
+async function readSweep(db:any):Promise<GallerySweep|null>{
+  try{const v=(await first(db,"SELECT value FROM "+X+" WHERE key='exclude_sweep'"))?.value;return v?JSON.parse(v):null}
+  catch(e){if(missingTable(e)||e instanceof SyntaxError)return null;throw e}
+}
+export async function gallerySweepPending(db:any){const m=await readSweep(db);return !!m&&m.phase!=="done"}
+const rowidChunks=(table:string,ids:number[],scope:string,db:any)=>{
+  const out:any[]=[]
+  for(let i=0;i<ids.length;i+=90){const part=ids.slice(i,i+90);out.push(query(db,"DELETE FROM "+table+" WHERE rowid IN ("+part.map(()=>"?").join(",")+") AND scope=?",...part,scope))}
+  return out
+}
+export async function sweepGalleryExcludes(g:Pick<GalleryCtx,"db"|"scope"|"ignored"|"excludes">,now=Date.now(),scan=GALLERY_EXCLUDE_SCAN){
+  if(!g.excludes.rules.length)return null
+  const db=g.db,day=utcDay()
+  try{
+    const sig=sweepSig(g.excludes.rules)
+    let m=await readSweep(db)
+    // New rules, or a new scope: start over (the scope's rows are new to them).
+    if(!m||m.sig!==sig||m.scope!==g.scope)m={sig,scope:g.scope,phase:"queue",cursor:0,removed:0,started:now,finished:0}
+    if(m.phase==="done")return null
+    const budget=await first(db,"SELECT write_units FROM "+B+" WHERE day=?",day)
+    if(Number(budget?.write_units||0)>GALLERY_EXCLUDE_WRITE_LIMIT)return null
+    const statements:any[]=[],phase=m.phase
+    let removed=0
+    if(phase==="queue"||phase==="items"){
+      const table=phase==="queue"?Q:I,col=phase==="queue"?"path":"full_path"
+      const list=await rows(db,"SELECT rowid AS r,"+col+" AS p"+(phase==="items"?",day,epoch":"")+" FROM "+table+" WHERE rowid>? AND scope=? ORDER BY rowid LIMIT ?",m.cursor,g.scope,scan)
+      const hit=list.filter(x=>g.ignored(String(x.p)))
+      removed=hit.length
+      statements.push(...rowidChunks(table,hit.map(x=>Number(x.r)),g.scope,db))
+      if(phase==="items"){
+        const s=await first(db,"SELECT epoch,done FROM "+S+" WHERE scope=?",g.scope)
+        const visible=s?visibleEpoch(s):1,months=new Set(hit.filter(x=>Number(x.epoch)>=visible).map(x=>String(x.day).slice(0,7)))
+        if(months.size){const dirty=","+[...months].join(",");statements.push(query(db,"UPDATE "+S+" SET "+appendDirty+" WHERE scope=?",dirty,dirty,g.scope))}
+      }
+      m=list.length<scan?{...m,phase:phase==="queue"?"items":"plans",cursor:0}:{...m,cursor:Number(list[list.length-1].r)}
+    }else{
+      let folders:string[]=[]
+      try{folders=(await rows(db,"SELECT folder FROM "+TP+" WHERE scope=?",g.scope)).map(x=>String(x.folder)).filter(f=>g.ignored(f))}catch(e){if(!missingTable(e))throw e}
+      for(let i=0;i<folders.length;i+=90){const part=folders.slice(i,i+90);statements.push(query(db,"DELETE FROM "+TP+" WHERE scope=? AND folder IN ("+part.map(()=>"?").join(",")+")",g.scope,...part))}
+      removed=folders.length
+      m={...m,phase:"done",cursor:0,finished:now}
+    }
+    m={...m,removed:m.removed+(phase==="plans"?0:removed)}
+    statements.push(query(db,sweepUpsertSql,JSON.stringify(m),now))
+    const results=await db.batch(statements)
+    const written=results.reduce((a:number,r:any)=>a+rowsWritten(r),0)
+    if(written>0)await query(db,"INSERT INTO "+B+"(day,pages,write_units) VALUES(?,0,?) ON CONFLICT(day) DO UPDATE SET write_units=write_units+excluded.write_units",day,written).run()
+    const out={phase,removed,next:m.phase,total:m.removed,rows_written:written}
+    if(removed||m.phase!==phase)console.log("[GalleryExclude] swept",out)
+    return out
+  }catch(e){
+    if(missingTable(e))return null
+    console.warn("[GalleryExclude] skipped",String((e as any)?.message||e).slice(0,200))
+    return null
+  }
+}
+const sweepView=(m:GallerySweep|null)=>m?{phase:m.phase,removed:m.removed,started:m.started,finished:m.finished}:null
+galleryMemoryRouter.get("/excludes",async(c)=>{
+  try{
+    const g=await context(c);if(!g)return fail(c,"无权管理相册排除目录。",403)
+    return ok(c,{text:g.excludes.text,rules:g.excludes.rules,sweep:sweepView(await readSweep(g.db))})
+  }catch(e){return galleryFailure(c,e,"暂时无法读取排除目录。")}
+})
+// Saving takes effect at once for every read and scan. Rows already indexed
+// are swept by the cron. A rule taken away cannot bring back rows that were
+// removed, so the next complete pass is made due to index those folders again.
+galleryMemoryRouter.post("/excludes",async(c)=>{
+  try{
+    const g=await context(c);if(!g)return fail(c,"无权管理相册排除目录。",403)
+    const body=await c.req.json().catch(()=>({}))
+    const next=parseGalleryExcludes(typeof body?.text==="string"?body.text:"")
+    if(next.errors.length)return fail(c,next.errors.slice(0,5).join("；"),400)
+    const now=Date.now(),restored=g.excludes.rules.some(r=>!next.rules.includes(r))
+    const m:GallerySweep={sig:sweepSig(next.rules),scope:g.scope,phase:next.rules.length?"queue":"done",cursor:0,removed:0,started:now,finished:next.rules.length?0:now}
+    await ensureGallerySettings(g.db)
+    const batch=[
+      query(g.db,"INSERT INTO "+X+"(key,value,updated_at) VALUES('exclude',?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",next.text.trim(),now),
+      query(g.db,sweepUpsertSql,JSON.stringify(m),now),
+    ]
+    if(restored)batch.push(query(g.db,"UPDATE "+S+" SET completed_at=0 WHERE scope=? AND done=1",g.scope))
+    await g.db.batch(batch)
+    return ok(c,{text:next.text.trim(),rules:next.rules,sweep:sweepView(m),restored})
+  }catch(e){return galleryFailure(c,e,"保存排除目录失败，请稍后重试。")}
+})
+async function ensureGallerySettings(db:any){await db.prepare(settingsSchema).run()}
+export { schema as gallerySchema, settingsSchema as gallerySettingsSchema }

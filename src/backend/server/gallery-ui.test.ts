@@ -485,7 +485,7 @@ test("bulk mode is loaded-only, explicit-download and does not proxy originals",
  assert.match(galleryHtml,/id="bulkPicker"/)
  assert.match(galleryHtml,/id="bulkAll"/)
  assert.match(galleryHtml,/id="bulkStart"/)
- assert.match(galleryHtml,/20261207-bulk24/)
+ assert.match(galleryHtml,/20261208-exclude1/)
  assert.match(galleryJs,/bulkFiles=memPageItems.slice\(\)/)
  assert.match(galleryJs,/const ready=albumMode&&!bulkMode/)
  assert.match(galleryJs,/function bulkRangeSelection\(/)

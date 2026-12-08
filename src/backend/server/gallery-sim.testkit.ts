@@ -87,7 +87,7 @@ export async function simulate(
   t: any,
   upstream: Upstream,
   days: number,
-  onTick?: (tick: number, sql: DatabaseSync) => void,
+  onTick?: (tick: number, sql: DatabaseSync, env: any) => unknown,
   hooks: { onLog?: (args: any[]) => void; onExec?: (q: string, args: any[]) => void } = {},
 ) {
   t.mock.timers.enable({ apis: ["Date"], now: START })
@@ -155,7 +155,7 @@ export async function simulate(
         try {
           await runGalleryCron(env, tick)
         } catch {}
-        onTick?.(tick, sql)
+        await onTick?.(tick, sql, env)
       }
     }
   } finally {
@@ -163,7 +163,7 @@ export async function simulate(
     console.warn = realWarn
     console.log = realLog
   }
-  return { sql, listings }
+  return { sql, listings, env }
 }
 
 export const one = (sql: DatabaseSync, q: string, ...args: any[]) => (sql.prepare(q).get(...args) as any) || {}

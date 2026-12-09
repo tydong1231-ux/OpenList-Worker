@@ -890,7 +890,7 @@ const utcDayBefore=(now:number,days:number)=>new Date(now-days*24*HOUR).toISOStr
 const rowsWritten=(r:any)=>{const n=Number(r?.meta?.rows_written);return Number.isFinite(n)&&n>0?n:0}
 
 export async function collectGalleryGarbage(g:Pick<GalleryCtx,"db"|"scope">,now=Date.now(),limit=GALLERY_GC_ROWS){
-  const day=utcDay(),db=g.db
+  const day=new Date(now).toISOString().slice(0,10),db=g.db
   try{
     const budget=await first(db,"SELECT write_units FROM "+B+" WHERE day=?",day)
     if(Number(budget?.write_units||0)>GALLERY_GC_WRITE_LIMIT)return null
@@ -939,13 +939,25 @@ export async function collectGalleryGarbage(g:Pick<GalleryCtx,"db"|"scope">,now=
 // the queue first (so the scanner stops visiting those folders), then the
 // media, then saved thumbnail plans. One rowid-ordered page per cron tick,
 // matched in JS, so each row is read once per rule change and no index on
-// paths is needed. Deleted visible media mark their months for the stats
-// recount. Charged to the shared write budget, with a higher ceiling than
-// scanning: removing unwanted rows is what the owner asked for first.
-export const GALLERY_EXCLUDE_SCAN=1500, GALLERY_EXCLUDE_WRITE_LIMIT=60000
+// paths is needed. Once media were removed the stats are recounted in full,
+// once, at the end (per-month marks would recount the same large months over
+// and over while the sweep runs). Writes are charged to the shared write
+// budget, with a higher ceiling than scanning; reads are counted per day in
+// the sweep's own record and stop the sweep at GALLERY_EXCLUDE_READ_LIMIT.
+export const GALLERY_EXCLUDE_SCAN=1500, GALLERY_EXCLUDE_WRITE_LIMIT=60000, GALLERY_EXCLUDE_READ_LIMIT=500000
+// Rowid access only. D1 keeps no ANALYZE statistics, and without them SQLite
+// prefers any index starting with scope; every row has the one scope, so that
+// reads the whole table for each statement (2026-12-08 in production: about
+// 67,000 rows read per 90-row delete, 130,000 per page scanned, which spent
+// the account's daily read allowance). NOT INDEXED leaves only the rowid.
+export const gallerySweepScanSql=(table:string,cols:string)=>"SELECT rowid AS r,"+cols+" FROM "+table+" NOT INDEXED WHERE rowid>? AND scope=? ORDER BY rowid LIMIT ?"
+export function gallerySweepDeleteSql(table:string,n:number){
+  if(!Number.isInteger(n)||n<1||n>90)throw Error("GALLERY_SWEEP_DELETE_COUNT")
+  return "DELETE FROM "+table+" NOT INDEXED WHERE rowid IN ("+Array(n).fill("?").join(",")+") AND scope=?"
+}
 // Parameters: scope, folder, folder+"/", folder+"0" (the folder and its subtree).
 export const galleryDropFolderSql="DELETE FROM "+Q+" WHERE scope=? AND (path=? OR (path>=? AND path<?))"
-type GallerySweep={sig:string,scope:string,phase:"queue"|"items"|"plans"|"done",cursor:number,removed:number,started:number,finished:number}
+type GallerySweep={sig:string,scope:string,phase:"queue"|"items"|"plans"|"done",cursor:number,removed:number,started:number,finished:number,media?:number,read_day?:string,reads?:number}
 const sweepSig=(rules:readonly string[])=>String(stableHash(rules.join("\n")))+":"+rules.length
 const sweepUpsertSql="INSERT INTO "+X+"(key,value,updated_at) VALUES('exclude_sweep',?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at"
 async function readSweep(db:any):Promise<GallerySweep|null>{
@@ -955,34 +967,40 @@ async function readSweep(db:any):Promise<GallerySweep|null>{
 export async function gallerySweepPending(db:any){const m=await readSweep(db);return !!m&&m.phase!=="done"}
 const rowidChunks=(table:string,ids:number[],scope:string,db:any)=>{
   const out:any[]=[]
-  for(let i=0;i<ids.length;i+=90){const part=ids.slice(i,i+90);out.push(query(db,"DELETE FROM "+table+" WHERE rowid IN ("+part.map(()=>"?").join(",")+") AND scope=?",...part,scope))}
+  for(let i=0;i<ids.length;i+=90){const part=ids.slice(i,i+90);out.push(query(db,gallerySweepDeleteSql(table,part.length),...part,scope))}
   return out
 }
-export async function sweepGalleryExcludes(g:Pick<GalleryCtx,"db"|"scope"|"ignored"|"excludes">,now=Date.now(),scan=GALLERY_EXCLUDE_SCAN){
+const rowsRead=(r:any)=>{const n=Number(r?.meta?.rows_read);return Number.isFinite(n)&&n>0?n:0}
+export async function sweepGalleryExcludes(g:Pick<GalleryCtx,"db"|"scope"|"ignored"|"excludes">,now=Date.now(),scan=GALLERY_EXCLUDE_SCAN,readLimit=GALLERY_EXCLUDE_READ_LIMIT){
   if(!g.excludes.rules.length)return null
-  const db=g.db,day=utcDay()
+  const db=g.db,day=new Date(now).toISOString().slice(0,10)
   try{
     const sig=sweepSig(g.excludes.rules)
     let m=await readSweep(db)
     // New rules, or a new scope: start over (the scope's rows are new to them).
     if(!m||m.sig!==sig||m.scope!==g.scope)m={sig,scope:g.scope,phase:"queue",cursor:0,removed:0,started:now,finished:0}
     if(m.phase==="done")return null
+    let reads=m.read_day===day?Number(m.reads||0):0
+    if(reads>=readLimit)return null
     const budget=await first(db,"SELECT write_units FROM "+B+" WHERE day=?",day)
     if(Number(budget?.write_units||0)>GALLERY_EXCLUDE_WRITE_LIMIT)return null
     const statements:any[]=[],phase=m.phase
     let removed=0
     if(phase==="queue"||phase==="items"){
       const table=phase==="queue"?Q:I,col=phase==="queue"?"path":"full_path"
-      const list=await rows(db,"SELECT rowid AS r,"+col+" AS p"+(phase==="items"?",day,epoch":"")+" FROM "+table+" WHERE rowid>? AND scope=? ORDER BY rowid LIMIT ?",m.cursor,g.scope,scan)
+      const page=await query(db,gallerySweepScanSql(table,col+" AS p"),m.cursor,g.scope,scan).all()
+      const list=(page.results||[]) as any[]
+      reads+=rowsRead(page)
+      // A page reads about its own size; anything far beyond that is a bad plan: stop for the day.
+      if(rowsRead(page)>2*scan+100){reads=Math.max(reads,readLimit);console.warn("[GalleryExclude] page read "+rowsRead(page)+" rows; paused for today")}
       const hit=list.filter(x=>g.ignored(String(x.p)))
       removed=hit.length
       statements.push(...rowidChunks(table,hit.map(x=>Number(x.r)),g.scope,db))
-      if(phase==="items"){
-        const s=await first(db,"SELECT epoch,done FROM "+S+" WHERE scope=?",g.scope)
-        const visible=s?visibleEpoch(s):1,months=new Set(hit.filter(x=>Number(x.epoch)>=visible).map(x=>String(x.day).slice(0,7)))
-        if(months.size){const dirty=","+[...months].join(",");statements.push(query(db,"UPDATE "+S+" SET "+appendDirty+" WHERE scope=?",dirty,dirty,g.scope))}
-      }
-      m=list.length<scan?{...m,phase:phase==="queue"?"items":"plans",cursor:0}:{...m,cursor:Number(list[list.length-1].r)}
+      if(phase==="items")m={...m,media:Number(m.media||0)+removed}
+      const last=list.length<scan
+      // The media are all removed: recount the stats once, in full.
+      if(last&&phase==="items"&&Number(m.media||0)>0)statements.push(query(db,"UPDATE "+S+" SET stats_dirty='*' WHERE scope=?",g.scope))
+      m=last?{...m,phase:phase==="queue"?"items":"plans",cursor:0}:{...m,cursor:Number(list[list.length-1].r)}
     }else{
       let folders:string[]=[]
       try{folders=(await rows(db,"SELECT folder FROM "+TP+" WHERE scope=?",g.scope)).map(x=>String(x.folder)).filter(f=>g.ignored(f))}catch(e){if(!missingTable(e))throw e}
@@ -990,12 +1008,15 @@ export async function sweepGalleryExcludes(g:Pick<GalleryCtx,"db"|"scope"|"ignor
       removed=folders.length
       m={...m,phase:"done",cursor:0,finished:now}
     }
-    m={...m,removed:m.removed+(phase==="plans"?0:removed)}
+    m={...m,removed:m.removed+(phase==="plans"?0:removed),read_day:day,reads}
     statements.push(query(db,sweepUpsertSql,JSON.stringify(m),now))
     const results=await db.batch(statements)
     const written=results.reduce((a:number,r:any)=>a+rowsWritten(r),0)
+    // Charge the batch's reads to the next run (the record above is already written).
+    const batchReads=results.reduce((a:number,r:any)=>a+rowsRead(r),0)
+    if(batchReads>0)await query(db,sweepUpsertSql,JSON.stringify({...m,reads:reads+batchReads}),now).run()
     if(written>0)await query(db,"INSERT INTO "+B+"(day,pages,write_units) VALUES(?,0,?) ON CONFLICT(day) DO UPDATE SET write_units=write_units+excluded.write_units",day,written).run()
-    const out={phase,removed,next:m.phase,total:m.removed,rows_written:written}
+    const out={phase,removed,next:m.phase,total:m.removed,rows_written:written,rows_read:reads+batchReads}
     if(removed||m.phase!==phase)console.log("[GalleryExclude] swept",out)
     return out
   }catch(e){

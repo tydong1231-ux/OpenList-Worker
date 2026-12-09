@@ -4,7 +4,7 @@ import { DatabaseSync } from "node:sqlite"
 import { Hono } from "hono"
 import { sign } from "hono/jwt"
 import { compileGalleryExcludes, parseGalleryExcludes } from "./gallery-exclude"
-import { galleryMemoryRouter, gallerySchema, gallerySettingsSchema, sweepGalleryExcludes } from "./gallery-memory"
+import { galleryDropFolderSql, galleryMemoryRouter, gallerySchema, gallerySettingsSchema, gallerySweepDeleteSql, gallerySweepScanSql, sweepGalleryExcludes } from "./gallery-memory"
 import { DAY, ROOT, START, fakeD1, one, photos, simulate, type Upstream } from "./gallery-sim.testkit"
 
 /**
@@ -12,7 +12,12 @@ import { DAY, ROOT, START, fakeD1, one, photos, simulate, type Upstream } from "
  * - a rule covers exactly the folders it names and everything below them
  *   (checked against a segment-by-segment reference matcher);
  * - the sweep removes exactly the covered rows of the current scope, every
- *   covered row, a bounded page at a time, and marks the months it changed;
+ *   covered row, a bounded page at a time, and asks for one full stats
+ *   recount once media were removed;
+ * - every sweep statement reaches rows by rowid, never through an index on
+ *   scope (D1 keeps no ANALYZE statistics; with an index the statement read
+ *   the whole table, which spent the account's daily read allowance), and the
+ *   sweep stops for the day at its read limit;
  * - once a rule is saved the scanner never lists a covered folder again, a
  *   pass whose open folders were all covered still completes, and taking a
  *   rule away brings its folders back with the next complete pass.
@@ -141,9 +146,9 @@ test("the sweep removes exactly the covered rows of the current scope, a bounded
     const gone = items0.filter((x) => !keep(x, x.full_path)).length + queue0.filter((x) => !keep(x, x.path)).length
     assert.equal(marker.phase, "done")
     assert.equal(marker.removed, gone)
-    const months = new Set(items0.filter((x) => !keep(x, x.full_path) && x.epoch >= visible).map((x) => String(x.day).slice(0, 7)))
-    const dirty = new Set(String(one(sql, "SELECT stats_dirty FROM private_gallery_state").stats_dirty).split(",").filter(Boolean))
-    assert.deepEqual([...dirty].sort(), [...months].sort(), `seed ${seed}: months of the removed visible media are recounted`)
+    const media = items0.filter((x) => !keep(x, x.full_path)).length
+    assert.equal(one(sql, "SELECT stats_dirty FROM private_gallery_state").stats_dirty, media ? "*" : "", `seed ${seed}: one full recount iff media were removed`)
+    void visible
     const units = Number(one(sql, "SELECT write_units FROM private_gallery_budget").write_units || 0)
     assert.ok(units >= gone, "every removal is charged to the write budget")
     assert.equal(await sweepGalleryExcludes(g, START, scan), null, "a finished sweep does nothing")
@@ -220,4 +225,40 @@ test("over real cron ticks: covered folders are never listed again, the pass com
   assert.ok(Number(state.epoch) >= 2, "removing a rule made the next complete pass due")
   const stats = JSON.parse(one(sql, "SELECT payload FROM private_gallery_stats").payload)
   assert.equal(stats.reduce((n: number, m: any) => n + Number(m.n), 0), 10, "stats count only what is shown")
+})
+
+test("every sweep statement reaches rows by rowid, even without ANALYZE statistics", () => {
+  const sql = new DatabaseSync(":memory:")
+  for (const s of gallerySchema) sql.exec(s)
+  // Production shape: one scope, many rows, and no sqlite_stat1 (D1 keeps none).
+  const add = sql.prepare("INSERT INTO private_gallery_items(scope,epoch,fid,full_path,folder,name,kind,day,date_source,size,tag,thumb_enc,shuffle) VALUES('S',1,?,?,'/r','n','image','2024-01-01','name',1,'','',?)")
+  for (let i = 0; i < 3000; i++) add.run("f" + i, "/r/n" + i, i)
+  const plan = (q: string) => (sql.prepare("EXPLAIN QUERY PLAN " + q).all(...Array(q.split("?").length - 1).fill(1)) as any[]).map((r) => r.detail).join(" | ")
+  for (const table of ["private_gallery_items", "private_gallery_queue"]) {
+    for (const q of [gallerySweepScanSql(table, "rowid"), gallerySweepDeleteSql(table, 1), gallerySweepDeleteSql(table, 90)]) {
+      const p = plan(q)
+      assert.match(p, /USING INTEGER PRIMARY KEY \(rowid[>=]\?\)/, p)
+      assert.doesNotMatch(p, /USING (COVERING )?INDEX|TEMP B-TREE|^SCAN/, p)
+    }
+  }
+  assert.match(plan(galleryDropFolderSql), /private_gallery_queue_path/)
+})
+
+test("the sweep stops for the day at its read limit and resumes the next day", async () => {
+  const sql = new DatabaseSync(":memory:")
+  for (const s of gallerySchema) sql.exec(s)
+  sql.exec(gallerySettingsSchema)
+  sql.prepare("INSERT INTO private_gallery_state(scope,epoch,done,stats_dirty) VALUES('cur',1,1,'')").run()
+  const add = sql.prepare("INSERT INTO private_gallery_items(scope,epoch,fid,full_path,folder,name,kind,day,date_source,size,tag,thumb_enc,shuffle) VALUES('cur',1,?,?,?,'n.jpg','image','2024-01-01','name',1,'','',0)")
+  for (let i = 0; i < 400; i++) add.run("f" + i, ROOT + (i % 2 ? "/Shared/" : "/Family/") + i + ".jpg", ROOT + (i % 2 ? "/Shared" : "/Family"))
+  const rules = ["Shared"]
+  const g = { db: fakeD1(sql), scope: "cur", ignored: compileGalleryExcludes(rules), excludes: { text: "", rules, errors: [] } }
+  let runs = 0
+  while (await sweepGalleryExcludes(g, START, 50, 300)) runs++
+  const marker = () => JSON.parse(one(sql, "SELECT value FROM private_gallery_settings WHERE key='exclude_sweep'").value)
+  assert.ok(runs > 0 && marker().phase !== "done", "paused before finishing")
+  assert.ok(marker().reads >= 300 && marker().reads < 300 + 50 + 200, "stopped right after crossing the limit")
+  while (await sweepGalleryExcludes(g, START + DAY, 50, 300)) runs++
+  assert.equal(marker().phase, "done", "the next day's allowance finishes it")
+  assert.equal(Number(one(sql, "SELECT count(*) AS n FROM private_gallery_items WHERE full_path LIKE '%/Shared/%'").n), 0)
 })

@@ -34,7 +34,9 @@ try{
  const a=galleryJs.indexOf("// Thumbnail pixels are cached locally"),b=galleryJs.indexOf("function fileTile(",a)
  if(a<0||b<=a)throw Error("Missing production thumbnail helpers")
  const helpers=galleryJs.slice(a,b)
- const fixture='const token="test-session-one",path="/photos",child=(p,n)=>p+"/"+n;const originalThumbObserver=null,galleryThumbObserver=null;function el(tag,cls){const n=document.createElement(tag);n.className=cls||"";return n}'
+ // Each phase signs in with a different session token: the cache key must not
+ // depend on it, so phase 2 still finds what phase 1 stored.
+ const fixture='const token=new URLSearchParams(location.search).get("phase")==="1"?"test-session-one":"test-session-two",path="/photos",child=(p,n)=>p+"/"+n;const originalThumbObserver=null,galleryThumbObserver=null;function el(tag,cls){const n=document.createElement(tag);n.className=cls||"";return n}'
  const assertions=
  'const verify=(v,m)=>{if(!v)throw Error(m)},delay=ms=>new Promise(r=>setTimeout(r,ms));'+
  'async function until(fn,m){for(let i=0;i<120;i++){if(await fn())return;await delay(100)}throw Error(m)}'+
@@ -43,8 +45,8 @@ try{
  'async function count(name){return(await(await caches.open(name)).keys()).length}'+
  'const phase=new URLSearchParams(location.search).get("phase"),cors='+JSON.stringify(cors)+',opaque='+JSON.stringify(opaque)+';'+
  '(async()=>{await ready();const suffix=phase==="1"?"/valid":"/expired";const c=await image("readable",cors+suffix),o=await image("opaque",opaque+suffix);verify(c.classList.contains("loaded")&&o.classList.contains("loaded"),"readable/opaque thumbnail must decode");verify(c._thumbRoute&&o._thumbRoute,"must use mapped thumbnail route");'+
- 'if(phase==="1"){await until(async()=>await count("gallery-thumb-readable-v1")===1&&await count("gallery-thumb-opaque-v1")===1,"cache writes missing");const keys=await(await caches.open("gallery-thumb-readable-v1")).keys();verify(new URL(keys[0].url).searchParams.get("p")==="1","launch image not prioritized");verify(!keys[0].url.includes("valid")&&!keys[0].url.includes("test-session"),"signed URL/session must not be a cache key")}'+
- 'else{const broken=await image("missing",cors+"/expired");verify(!broken.classList.contains("loaded")&&getComputedStyle(broken).opacity==="0","failed image glyph is visible");clearLocalThumbCache();await until(async()=>await count("gallery-thumb-readable-v1")===0&&await count("gallery-thumb-opaque-v1")===0,"logout cache not cleared")}document.body.dataset.test="pass";await fetch("/@test-result",{method:"POST",body:"pass"})})().catch(e=>{document.body.dataset.test="fail";fetch("/@test-result",{method:"POST",body:String(e.stack||e)})});'
+ 'if(phase==="1"){await until(async()=>await count("gallery-thumb-readable-v2")===1&&await count("gallery-thumb-opaque-v2")===1,"cache writes missing");const keys=await(await caches.open("gallery-thumb-readable-v2")).keys();verify(new URL(keys[0].url).searchParams.get("p")==="1","launch image not prioritized");verify(!keys[0].url.includes("valid")&&!keys[0].url.includes("test-session"),"signed URL/session must not be a cache key");verify(JSON.parse(localStorage.getItem("gallery-thumb-salt-v1")).salt.length===32,"device salt missing")}'+
+ 'else{const snap=await image("readable","");verify(snap.classList.contains("loaded")&&snap._thumbRoute,"a snapshot tile without a link must load from the local cache");const none=await image("never-cached","");verify(none.dataset.failed==="1"&&!none.classList.contains("loaded"),"an uncached snapshot tile must fail locally");const broken=await image("missing",cors+"/expired");verify(!broken.classList.contains("loaded")&&getComputedStyle(broken).opacity==="0","failed image glyph is visible");clearLocalThumbCache(true);await until(async()=>await count("gallery-thumb-readable-v2")===0&&await count("gallery-thumb-opaque-v2")===0,"logout cache not cleared");verify(!localStorage.getItem("gallery-thumb-salt-v1"),"logout must forget the device salt");await until(async()=>!(await caches.keys()).includes("gallery-thumb-meta-v1"),"logout must delete the stored salt")}document.body.dataset.test="pass";await fetch("/@test-result",{method:"POST",body:"pass"})})().catch(e=>{document.body.dataset.test="fail";fetch("/@test-result",{method:"POST",body:String(e.stack||e)})});'
  let report=null;
  const port=await listen(http.createServer((req,res)=>{
   const url=new URL(req.url,"http://localhost")
@@ -84,7 +86,7 @@ try{
  // One intentionally missing image can retry the same expired URL directly.
  // Neither cached thumbnail may re-fetch its now-expired signature.
  if(counts.opaque!==first.opaque||counts.cors-first.cors<1||counts.cors-first.cors>2)throw Error("Unexpected repeat requests: "+JSON.stringify({first,counts}))
- console.log("PASS: real readable and opaque cache survive browser restart; expired URL never needed, launch priority, hidden broken image, logout purge")
+ console.log("PASS: real readable and opaque cache survive browser restart and a new session token; expired URL never needed, link-less snapshot tiles served locally, launch priority, hidden broken image, logout purge")
 }finally{
  for(const server of servers)server.closeAllConnections?.();
  await Promise.all(servers.map(server=>new Promise(r=>server.close(r))))

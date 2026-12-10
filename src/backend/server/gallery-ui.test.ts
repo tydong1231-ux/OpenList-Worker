@@ -201,6 +201,7 @@ test("timeline append keeps the existing rows and viewport while a new page is i
  const timelineScrollY=()=>window.scrollY,resetTimelinePaging=()=>{resets++},schedule=()=>{scheduled++};
  const galleryRead=()=>new Promise(r=>resolve=r);
  function renderTimelineWindow(){rendered++;window.scrollY+=700}
+ let memProvisional=false,albumTiming={};const snapshotDefault=()=>false,saveAlbumSnapshot=()=>{},stripLinks=f=>f,patchProvisionalTiles=()=>{},clearTimelineNodes=()=>{};
  `
  const h=new Function(setup+galleryJs.slice(a,b)+`;return {
   load:timelineLoad,finish:(d)=>resolve(d),scroll:y=>window.scrollY=y,
@@ -212,6 +213,27 @@ test("timeline append keeps the existing rows and viewport while a new page is i
  h.finish({items:[{id:"a"},{id:"b"},{id:"c"}],next:{key:"2026-11-23",fid:"c"}})
  await pending
  assert.deepEqual(h.snapshot(),{ids:["a","b","c"],next:{key:"2026-11-23",fid:"c"},loading:false,scroll:850,rendered:1,resets:1,scheduled:1,calls:[850]})
+})
+
+
+test("album snapshot is drawn first and merged in place when the fresh first page matches",async()=>{
+ const a=galleryJs.indexOf("async function timelineLoad()"),b=galleryJs.indexOf("function mediaTile",a)
+ const run=(fresh:any[])=>new Function("fresh",`
+ let memActive=true,memLoading=false,memDone=false,memError=false,memLastError="",memAbort=null;
+ let memTimelineGen=1,memNext=null,memPageItems=[{id:"a",day:"2026-12-01",_provisional:true},{id:"b",day:"2026-12-01",_provisional:true}],memSeen=new Set(["a","b"]),memDataVersion=1;
+ let albumMode=true,memFolderActive=false,cleared=0,patched=null,saved=null,rendered=0;
+ const window={scrollY:0,scrollTo(){}};const $=()=>({open:false});
+ const timelineParams=()=>({toString:()=>""}),timelineStatus=()=>{},authFailure=()=>false,timelineScrollY=()=>0,resetTimelinePaging=()=>{},schedule=()=>{};
+ const galleryRead=async()=>({items:fresh,next:{key:"2026-11-30",fid:"z"}});
+ function renderTimelineWindow(){rendered++}
+ let memProvisional=true,albumTiming={start:1};const performance={now:()=>5};
+ const snapshotDefault=()=>true,saveAlbumSnapshot=(k,v)=>{saved=[k,v]},stripLinks=f=>{const {thumb,sign,...r}=f;return r};
+ const patchProvisionalTiles=m=>{patched=[...m.keys()]},clearTimelineNodes=()=>{cleared++};
+ `+galleryJs.slice(a,b)+`;return timelineLoad().then(()=>({ids:memPageItems.map(f=>f.id),provisional:memPageItems.some(f=>f._provisional),memProvisional,cleared,patched,saved,rendered,timing:albumTiming.timeline_ms}))`)(fresh)
+ const same=await run([{id:"a",day:"2026-12-01",thumb:"https://x/a",sign:"s"},{id:"b",day:"2026-12-01",thumb:"https://x/b"}])
+ assert.deepEqual(same,{ids:["a","b"],provisional:false,memProvisional:false,cleared:0,patched:["a","b"],saved:["items",[{id:"a",day:"2026-12-01"},{id:"b",day:"2026-12-01"}]],rendered:1,timing:4})
+ const changed=await run([{id:"n",day:"2026-12-02",thumb:"https://x/n"},{id:"a",day:"2026-12-01"},{id:"b",day:"2026-12-01"}])
+ assert.deepEqual([changed.ids,changed.provisional,changed.cleared,changed.patched],[["n","a","b"],false,1,null],"a new photo replaces the snapshot instead of shifting stale tiles")
 })
 
 
@@ -395,7 +417,12 @@ test("private thumbnail cache is identity-keyed, opt-in per visible tile and gra
  assert.match(galleryJs,/gallery-thumb-map/)
  assert.match(galleryJs,/startThumbWhenVisible\(img,\(\)=>setThumbSource\(img,url\)\)/)
  assert.match(galleryJs,/if\(url\)\{setThumbSource\(img,url,false\);return\}/)
- assert.match(galleryJs,/clearLocalThumbCache\(\)/)
+ // Logging out forgets this device's thumbnails; an expired session does not.
+ assert.match(galleryJs,/clearLocalThumbCache\(true\);gate\(\)/)
+ // A snapshot tile with no fresh link waits for the feed; it never asks the server.
+ assert.match(galleryJs,/const cur=img\._galleryThumbFile\|\|f;\n  if\(cur\._provisional\)return;/)
+ assert.match(galleryJs,/function clearGalleryThumbs\(\)\{[^}]*\}/)
+ assert.doesNotMatch(galleryJs.match(/function clearGalleryThumbs\(\)\{[^\n]*/)![0],/clearLocalThumbCache|gallery-thumb-clear/)
  assert.match(galleryJs,/detachThumbs\(node\)/)
  assert.match(galleryCss,/\.gallery-thumb\{opacity:0!important/)
  assert.match(galleryCss,/\.gallery-thumb\.loaded\{opacity:1!important/)
@@ -485,7 +512,7 @@ test("bulk mode is loaded-only, explicit-download and does not proxy originals",
  assert.match(galleryHtml,/id="bulkPicker"/)
  assert.match(galleryHtml,/id="bulkAll"/)
  assert.match(galleryHtml,/id="bulkStart"/)
- assert.match(galleryHtml,/20261208-exclude1/)
+ assert.match(galleryHtml,/20261210-thumbcache1/)
  assert.match(galleryJs,/bulkFiles=memPageItems.slice\(\)/)
  assert.match(galleryJs,/const ready=albumMode&&!bulkMode/)
  assert.match(galleryJs,/function bulkRangeSelection\(/)

@@ -5,7 +5,7 @@ import { runGalleryCron } from "./gallery-memory"
 /**
  * Shared harness for gallery cron tests: the real runGalleryCron on node:sqlite
  * behind a minimal D1 shim, with a fake Quark TV listing API, driven through
- * every scheduled tick (UTC 01:00-16:55, every five minutes) of N days.
+ * every scheduled tick (every five minutes, all day) of N days.
  */
 
 export const DAY = 24 * 3600000
@@ -147,9 +147,9 @@ export async function simulate(
   console.warn = () => {}
   console.log = (...args: any[]) => hooks.onLog?.(args)
   try {
-    // Every cron tick (UTC 01:00-16:55, every five minutes) of each simulated day.
+    // Every cron tick (every five minutes, all day) of each simulated day.
     for (let d = 0; d < days; d++) {
-      for (let m = 60; m < 17 * 60; m += 5) {
+      for (let m = 0; m < 24 * 60; m += 5) {
         const tick = START + d * DAY + m * 60000
         t.mock.timers.setTime(tick + 1000)
         try {

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { DatabaseSync } from "node:sqlite"
-import { gallerySchema, galleryRecentTaskArgs, galleryRecentTaskSql } from "./gallery-memory"
+import { gallerySchema, galleryRecentTaskArgs, galleryRecentTaskSql, galleryHotTaskSql, galleryHotTaskArgs, galleryRotationTaskSql, galleryRotationTaskArgs } from "./gallery-memory"
 import { START, one, photos, simulate, type Upstream } from "./gallery-sim.testkit"
 
 /**
@@ -63,6 +63,57 @@ test("the bounded selection picks exactly what the full-queue query picked", () 
   for (const key of ["none", "open/priority 0", "priority 0", "priority 1", "priority 2", "priority 3"]) assert.ok((outcome.get(key) || 0) > 20, `${key}: ${JSON.stringify([...outcome])}`)
 })
 
+// The cron's two halves of the same selection. Oracle: the full-queue query
+// restricted to hot folders and the root, or to every other folder.
+const CANDIDATES = OLD.slice(0, OLD.indexOf(" SELECT * FROM candidates"))
+const ORDER = " ORDER BY CASE WHEN recent_page>0 THEN 0 ELSE 1 END,priority,checked_at,depth,fid LIMIT 1"
+const HOT_ORACLE = CANDIDATES + " SELECT * FROM candidates WHERE priority<=1 AND recent_due<=?" + ORDER
+const ROTATION_ORACLE = CANDIDATES + " SELECT * FROM candidates WHERE priority>=2 AND recent_due<=?" + ORDER
+
+test("the hot and rotation selections split the queue exactly and each picks what the full-queue query would", () => {
+  const db = database()
+  const addQ = db.prepare("INSERT INTO private_gallery_queue(scope,epoch,fid,path,depth,page,done,next_check,recent_page,checked_at,recent_due,failures) VALUES(?,?,?,?,?,?,?,?,?,?,?,0)")
+  const addI = db.prepare("INSERT INTO private_gallery_items(scope,epoch,fid,full_path,folder,name,kind,day,date_source,size,tag,thumb_enc,shuffle) VALUES(?,?,?,?,?,?,'image',?,'name',1,'','',0)")
+  const hot = [db.prepare(HOT_ORACLE), db.prepare(galleryHotTaskSql)], rotation = [db.prepare(ROTATION_ORACLE), db.prepare(galleryRotationTaskSql)], all = db.prepare(OLD)
+  let seed = 29
+  const rand = (n: number) => {
+    seed = (seed + 0x6d2b79f5) | 0
+    let x = Math.imul(seed ^ (seed >>> 15), 1 | seed)
+    x = (x + Math.imul(x ^ (x >>> 7), 61 | x)) ^ x
+    return ((x ^ (x >>> 14)) >>> 0) % n
+  }
+  const pick = <T,>(list: T[]) => list[rand(list.length)]
+  const PATHS = ["/r", "/r/a", "/r/b", "/r/c", "/r/a/d", "/r/e", "/r/f", "/r/a/g"]
+  const DAYS = ["2026-11-01", "2026-11-02", "2026-12-24", "2025-01-09", "0000-00-00"]
+  const now = 10 * 86400000, MIN = 60000, HOUR = 3600000
+  const DUE = [-1, 0, now - 1000, now, now + 1000, now + 4 * MIN, now + 29 * MIN, now + 3 * HOUR, now + 3 * 86400000]
+  const CHECKED = [0, 0, 1, now - MIN, now - 5 * MIN, now - 3 * HOUR, now - 2 * 86400000]
+  const seen = new Map<string, number>()
+  for (let trial = 0; trial < 6000; trial++) {
+    db.exec("DELETE FROM private_gallery_queue; DELETE FROM private_gallery_items")
+    const epoch = 1 + rand(3), visible = Math.max(1, epoch - rand(2))
+    for (const scope of ["s", "x"]) {
+      for (let i = 0, n = rand(scope === "s" ? 30 : 6); i < n; i++) {
+        addQ.run(scope, rand(5) ? epoch : epoch - 1, i === 0 && rand(2) ? "0" : "f" + i, pick(PATHS), rand(4), rand(3), rand(3), 0, rand(8) ? 0 : 1 + rand(3), pick(CHECKED), pick(DUE))
+      }
+      for (let i = 0, n = rand(90); i < n; i++) addI.run(scope, Math.max(0, visible - 1 + rand(3)), "i" + i, "/x", pick(PATHS), "n" + i, pick(DAYS))
+    }
+    const oracleArgs = ["s", visible, "s", epoch, now]
+    const [hotWant, hotGot] = [hot[0].get(...oracleArgs) as any, hot[1].get(...galleryHotTaskArgs("s", visible, epoch, now)) as any]
+    const [rotWant, rotGot] = [rotation[0].get(...oracleArgs) as any, rotation[1].get(...galleryRotationTaskArgs("s", visible, epoch, now)) as any]
+    assert.deepEqual(hotGot && { ...hotGot }, hotWant && { ...hotWant }, `hot, trial ${trial}`)
+    assert.deepEqual(rotGot && { ...rotGot }, rotWant && { ...rotWant }, `rotation, trial ${trial}`)
+    // Together they cover the whole recent lane: its pick is one of the two.
+    const whole = all.get(...oldArgs("s", visible, epoch, now, false)) as any
+    assert.deepEqual(whole && { ...whole }, (hotWant ?? rotWant) && { ...(hotWant && (!rotWant || Number(hotWant.recent_page) > 0 || Number(rotWant.recent_page) === 0) ? hotWant : rotWant) }, `split, trial ${trial}`)
+    const key = (hotWant ? "hot " + (hotWant.recent_page > 0 ? "open " : "") + hotWant.priority : "hot none") + " / " + (rotWant ? "rotation " + (rotWant.recent_page > 0 ? "open " : "") + rotWant.priority : "rotation none")
+    seen.set(key, (seen.get(key) || 0) + 1)
+  }
+  for (const k of ["hot none", "hot 0", "hot open 0", "hot 1", "rotation none", "rotation 2", "rotation 3", "rotation open"]) {
+    assert.ok([...seen.keys()].some((key) => key.includes(k)), `${k} never exercised: ${JSON.stringify([...seen])}`)
+  }
+})
+
 test("every queue access is a bounded index search, never a scan of the queue", () => {
   const db = database()
   const addQ = db.prepare("INSERT INTO private_gallery_queue(scope,epoch,fid,path,depth,recent_page,checked_at,recent_due) VALUES('s',1,?,?,?,0,?,0)")
@@ -78,6 +129,11 @@ test("every queue access is a bounded index search, never a scan of the queue", 
   // The last-checked walk needs no sort of its own: it stops at the first due row.
   assert.ok(!plan.some((d) => /SCAN q\b/.test(d)), plan.join("\n"))
   assert.deepEqual({ ...(db.prepare(galleryRecentTaskSql).get(...args) as any) }, { ...(db.prepare(OLD).get(...oldArgs("s", 1, 1, 10 ** 12, false)) as any) })
+  for (const [sql, a] of [[galleryHotTaskSql, galleryHotTaskArgs("s", 1, 1, 10 ** 12)], [galleryRotationTaskSql, galleryRotationTaskArgs("s", 1, 1, 10 ** 12)]] as const) {
+    const p = (db.prepare("EXPLAIN QUERY PLAN " + sql).all(...a) as any[]).map((r) => String(r.detail))
+    for (const d of p.filter((d) => / q\b| q USING/.test(d))) assert.match(d, /^SEARCH q USING INDEX (private_gallery_queue_(open|path|new|checked)|sqlite_autoindex_private_gallery_queue_1) \(scope=\? AND /, p.join("\n"))
+    assert.ok(!p.some((d) => /SCAN q\b/.test(d)), p.join("\n"))
+  }
 })
 
 test("an installation from before the upgrade gains the indexes, loses the redundant one, and gets the dirty-month column on its next tick", async (t) => {

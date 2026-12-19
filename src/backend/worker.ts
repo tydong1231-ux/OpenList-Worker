@@ -15,7 +15,7 @@ export default {
   fetch(request:Request,env:any,ctx:any) { return requestScope.run({env,pending:new WeakMap()},()=>app.fetch(request,env,ctx)) },
   async scheduled(controller: { cron: string; scheduledTime: number; noRetry?: () => void }, env: any) {
     // There is one registered schedule. Cloudflare can deliver an older or normalized
-    // cron string during propagation; runGalleryCron enforces the time window itself.
+    // cron string during propagation; runGalleryCron checks the tick itself.
     controller.noRetry?.()
     try { await requestScope.run({env,pending:new WeakMap()},()=>runGalleryCron(env, controller.scheduledTime)) }
     catch { console.warn("[GalleryCron] sync paused; next scheduled run resumes") }

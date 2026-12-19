@@ -72,10 +72,14 @@ test("a folder whose listing always fails backs off, refunds its reservation, do
 
   // Refund: the first failed attempt costs its real rows, not the 1,600 reserve.
   const firstFail = poisonAttempts[0].at - 1000
-  const before = budgetAt.get(firstFail - 5 * 60000)!
+  // Nothing is charged before the first tick.
+  const before = budgetAt.get(firstFail - 5 * 60000) ?? 0
   const after = budgetAt.get(firstFail)!
   assert.ok(after - before < 100, `failed attempt charged ${after - before} write units`)
-  assert.ok(unitsOn(sql, 0) < 2000, `whole day charged ${unitsOn(sql, 0)} write units`)
+  // The routine re-checks (the good album is hot, so every five minutes; the
+  // root every half hour) cost about 4,000 units a day; the poison folder's at
+  // most 12 refunded attempts add a few hundred, not 12 reservations of 1,600.
+  assert.ok(unitsOn(sql, 0) < 6000, `whole day charged ${unitsOn(sql, 0)} write units`)
 
   // Death safety: the claim itself recorded the attempt and pushed next_check out.
   assert.ok(claimSeen, "observed the full-lane claim of the good folder")
@@ -94,7 +98,8 @@ test("a folder whose listing always fails backs off, refunds its reservation, do
 })
 
 test("an outage that also fails the root never parks folders or completes the pass, and recovery needs no repair", async (t) => {
-  const outage = { from: START + 68 * 60000, to: START + 3 * DAY }
+  // After the first two ticks: the root is listed, the albums are not yet.
+  const outage = { from: START + 8 * 60000, to: START + 3 * DAY }
   const upstream: Upstream = (fid, now) => {
     if (now >= outage.from && now < outage.to) return null
     if (fid === "0") return [

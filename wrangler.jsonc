@@ -25,7 +25,7 @@
   // Free, reversible latency experiment for overseas D1 + Quark API.
   "placement": { "mode": "smart" },
   // 09:00-00:59 CST: unfinished generations every 5 min; incremental on :00/:30.
-  "triggers": { "crons": ["*/5 1-16 * * *"] },
+  "triggers": { "crons": ["*/5 * * * *"] },
   "routes": [{ "pattern": "drive.botly.cc", "custom_domain": true }],
   "assets": {
     "directory": "./dist",

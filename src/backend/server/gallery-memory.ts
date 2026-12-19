@@ -14,8 +14,15 @@ export const galleryMemoryRouter = new Hono()
 // Only one Quark page per step. No timers/cron or image/video downloads on the server.
 // D1 writes include SQL index maintenance. Reserve a worst-case page, then reconcile with actual D1 metadata.
 const DAILY_WRITE_BUDGET = 40000, PAGE_WRITE_RESERVE = 1600, PAGE_SIZE = 48, LEASE_MS = 180000, AUTO_REFRESH_MS = 7 * 24 * 60 * 60 * 1000
-export const GALLERY_CRON = "*/5 1-16 * * *"
+export const GALLERY_CRON = "*/5 * * * *"
 const HOUR=3600000, THUMB_REFRESH_MS=7*24*HOUR
+// Every tick re-checks the newest page of each hot folder (where the newest
+// photos are) and, every half hour, the root. A minute of slack keeps the due
+// time ahead of the next five-minute tick despite invocation delay.
+export const GALLERY_HOT_RECHECK_MS=4*60000, GALLERY_ROOT_RECHECK_MS=29*60000
+// At most this many hot/root checks per tick, so the work per tick and per day
+// stays bounded however many folders are hot.
+export const GALLERY_HOT_PER_TICK=3
 // Leave a small part of the existing shared cap for fresh uploads late in the
 // day. This is NOT an extra allowance or another concurrent worker.
 const FULL_WRITE_LIMIT=DAILY_WRITE_BUDGET-4000
@@ -100,18 +107,33 @@ export const galleryTaskCas="EXISTS (SELECT 1 FROM "+Q+" WHERE scope=? AND epoch
 // class's own probe returns too, so the best row of the union is the best of
 // the whole queue: the last probe is simply the first due row by last check.
 const recentDue="(q.recent_due<=? OR (?=1 AND q.checked_at>0 AND q.checked_at<=? AND q.recent_due>?))"
-export const galleryRecentTaskSql="WITH hot AS MATERIALIZED (SELECT DISTINCT folder FROM (SELECT folder FROM "+I+" INDEXED BY private_gallery_stream WHERE scope=? AND +epoch>=? ORDER BY day DESC,fid ASC LIMIT 64)), pick AS ("+
-  "SELECT q.* FROM "+Q+" q INDEXED BY private_gallery_queue_open WHERE q.scope=? AND q.epoch=? AND q.recent_page>0 AND q.recent_due<=?"+
-  " UNION ALL SELECT q.* FROM hot h CROSS JOIN "+Q+" q INDEXED BY private_gallery_queue_path WHERE q.scope=? AND q.path=h.folder AND q.epoch=? AND q.recent_page=0 AND "+recentDue+
-  " UNION ALL SELECT q.* FROM "+Q+" q WHERE q.scope=? AND q.epoch=? AND q.fid='0' AND q.recent_page=0 AND "+recentDue+
-  " UNION ALL SELECT * FROM (SELECT q.* FROM "+Q+" q INDEXED BY private_gallery_queue_new WHERE q.scope=? AND q.epoch=? AND q.recent_due<0 AND q.recent_page=0 ORDER BY q.checked_at,q.depth,q.fid LIMIT 1)"+
-  " UNION ALL SELECT * FROM (SELECT q.* FROM "+Q+" q INDEXED BY private_gallery_queue_checked WHERE q.scope=? AND q.epoch=? AND q.recent_due<=? ORDER BY q.checked_at,q.depth,q.fid LIMIT 1)"+
-  ") SELECT pick.*,CASE WHEN path IN (SELECT folder FROM hot) THEN 0 WHEN fid='0' THEN 1 WHEN recent_due<0 THEN 2 ELSE 3 END AS priority FROM pick ORDER BY CASE WHEN recent_page>0 THEN 0 ELSE 1 END,priority,checked_at,depth,fid LIMIT 1"
+const pickHead="WITH hot AS MATERIALIZED (SELECT DISTINCT folder FROM (SELECT folder FROM "+I+" INDEXED BY private_gallery_stream WHERE scope=? AND +epoch>=? ORDER BY day DESC,fid ASC LIMIT 64)), pick AS ("
+const pickOpen=(only:string)=>"SELECT q.* FROM "+Q+" q INDEXED BY private_gallery_queue_open WHERE q.scope=? AND q.epoch=? AND q.recent_page>0 AND q.recent_due<=?"+only
+const pickHot=" UNION ALL SELECT q.* FROM hot h CROSS JOIN "+Q+" q INDEXED BY private_gallery_queue_path WHERE q.scope=? AND q.path=h.folder AND q.epoch=? AND q.recent_page=0 AND "+recentDue
+const pickRoot=" UNION ALL SELECT q.* FROM "+Q+" q WHERE q.scope=? AND q.epoch=? AND q.fid='0' AND q.recent_page=0 AND "+recentDue
+const pickNew=(only:string)=>" UNION ALL SELECT * FROM (SELECT q.* FROM "+Q+" q INDEXED BY private_gallery_queue_new WHERE q.scope=? AND q.epoch=? AND q.recent_due<0 AND q.recent_page=0"+only+" ORDER BY q.checked_at,q.depth,q.fid LIMIT 1)"
+const pickChecked=(only:string)=>" UNION ALL SELECT * FROM (SELECT q.* FROM "+Q+" q INDEXED BY private_gallery_queue_checked WHERE q.scope=? AND q.epoch=? AND q.recent_due<=?"+only+" ORDER BY q.checked_at,q.depth,q.fid LIMIT 1)"
+const pickTail=") SELECT pick.*,CASE WHEN path IN (SELECT folder FROM hot) THEN 0 WHEN fid='0' THEN 1 WHEN recent_due<0 THEN 2 ELSE 3 END AS priority FROM pick ORDER BY CASE WHEN recent_page>0 THEN 0 ELSE 1 END,priority,checked_at,depth,fid LIMIT 1"
+export const galleryRecentTaskSql=pickHead+pickOpen("")+pickHot+pickRoot+pickNew("")+pickChecked("")+pickTail
+// The cron splits the recent lane in two so that neither starves the other:
+// hot folders and the root (priority 0 and 1) are checked first on every tick,
+// and one more page goes to every other folder (newly discovered first, then
+// the longest unchecked). Each is the same union restricted to its own rows.
+const onlyHot=" AND (q.fid='0' OR q.path IN (SELECT folder FROM hot))",notHot=" AND q.fid<>'0' AND q.path NOT IN (SELECT folder FROM hot)"
+export const galleryHotTaskSql=pickHead+pickOpen(onlyHot)+pickHot+pickRoot+pickTail
+export const galleryRotationTaskSql=pickHead+pickOpen(notHot)+pickNew(notHot)+pickChecked(notHot)+pickTail
 // A manual refresh may re-check hot folders and root early: last checked over
 // 5 minutes ago and not due within the next 30.
 export function galleryRecentTaskArgs(scope:string,visible:number,epoch:number,now:number,manual:boolean){
   const due=[now,manual?1:0,now-5*60000,now+30*60000]
   return [scope,visible,scope,epoch,now,scope,epoch,...due,scope,epoch,...due,scope,epoch,scope,epoch,now]
+}
+export function galleryHotTaskArgs(scope:string,visible:number,epoch:number,now:number){
+  const due=[now,0,now-5*60000,now+30*60000]
+  return [scope,visible,scope,epoch,now,scope,epoch,...due,scope,epoch,...due]
+}
+export function galleryRotationTaskArgs(scope:string,visible:number,epoch:number,now:number){
+  return [scope,visible,scope,epoch,now,scope,epoch,scope,epoch,now]
 }
 export const galleryFullTaskSql="SELECT * FROM "+Q+" WHERE scope=? AND epoch=? AND done=0 AND next_check<=? ORDER BY depth,fid LIMIT 1"
 export const galleryLaneTaskCas=galleryTaskCas.slice(0,-1)+" AND recent_due=? AND checked_at=?)"
@@ -129,7 +151,8 @@ export const galleryParkFullSql=completeFull("pages","?")
 // Parameters: completed_at, scope, epoch, now.
 export const galleryFinishFullSql="UPDATE "+S+" SET done=1,completed_at=?,last_full_pages=pages,last_full_dirs=(SELECT COUNT(*) FROM "+Q+" q WHERE q.scope="+S+".scope AND q.epoch="+S+".epoch) WHERE scope=? AND epoch=? AND done=0 AND pages>0 AND NOT "+unfinished+" AND (lease='' OR lease_until<?)"
 export const galleryProgressSql="SELECT COUNT(*) AS directories,COALESCE(SUM(CASE WHEN done=1 THEN 1 ELSE 0 END),0) AS directories_done,COALESCE(SUM(CASE WHEN done=2 THEN 1 ELSE 0 END),0) AS directories_skipped,COALESCE(SUM(CASE WHEN checked_at>0 THEN 1 ELSE 0 END),0) AS recent_checked FROM "+Q+" WHERE scope=? AND epoch=?"
-export function galleryPrefersRecent(scheduledTime:number){return new Date(scheduledTime).getUTCMinutes()%15===0}
+// While a full pass runs, every other tick's page goes to the recent lane.
+export function galleryPrefersRecent(scheduledTime:number){return new Date(scheduledTime).getUTCMinutes()%10===0}
 export function galleryLaneBudget(recent:boolean){return recent?DAILY_WRITE_BUDGET:FULL_WRITE_LIMIT}
 // Delay before the next attempt after `failures` consecutive failures: the old
 // fixed retry (5 min full, 30 min recent) doubling per failure, capped at a day.
@@ -269,7 +292,11 @@ async function beginFull(g:GalleryCtx,s:any) {
   ])
   return await getState(g)
 }
-async function scanStep(g:GalleryCtx,preferRecent=false,manual=false) {
+// pick: "all" (manual refresh) chooses among every recent class; the cron uses
+// "hot" (hot folders and root only, never the full lane) and "rotation" (every
+// other folder, or the full lane).
+export type GalleryPick="all"|"hot"|"rotation"
+async function scanStep(g:GalleryCtx,preferRecent=false,manual=false,pick:GalleryPick="all") {
   let s=await ensure(g)
   if(publicState(s).limited)return {...publicState(s),worked:false}
   const now=Date.now(),day=utcDay(),lease=crypto.randomUUID()
@@ -280,14 +307,20 @@ async function scanStep(g:GalleryCtx,preferRecent=false,manual=false) {
   const fullAllowed=!s.done&&Number(s.budget_writes||0)<=FULL_WRITE_LIMIT-PAGE_WRITE_RESERVE
   const manualFull=manual&&!preferRecent
   if(manualFull&&!fullAllowed)return {...publicState(s),worked:false}
-  let recent=!!s.done||preferRecent||!fullAllowed||(!manualFull&&!Number(s.recent_at||0))
-  const recentTask=()=>first(g.db,galleryRecentTaskSql,...galleryRecentTaskArgs(g.scope,visibleEpoch(s),Number(s.epoch),now,manual&&preferRecent))
+  const hotOnly=pick==="hot"
+  let recent=hotOnly||!!s.done||preferRecent||!fullAllowed||(!manualFull&&!Number(s.recent_at||0))
+  const visible=visibleEpoch(s),epoch=Number(s.epoch)
+  const recentTask=()=>hotOnly?first(g.db,galleryHotTaskSql,...galleryHotTaskArgs(g.scope,visible,epoch,now))
+    :pick==="rotation"?first(g.db,galleryRotationTaskSql,...galleryRotationTaskArgs(g.scope,visible,epoch,now))
+    :first(g.db,galleryRecentTaskSql,...galleryRecentTaskArgs(g.scope,visible,epoch,now,manual&&preferRecent))
   const fullTask=()=>first(g.db,galleryFullTaskSql,g.scope,s.epoch,now)
   let task=recent?await recentTask():await fullTask()
   // Keep both lanes making progress; an explicit recent refresh never advances
   // the historical cursor instead. A capped full lane may still do recent work.
-  if(!task&&recent&&fullAllowed&&!(manual&&preferRecent)){recent=false;task=await fullTask()}
-  if(!task&&!recent&&!manualFull){recent=true;task=await recentTask()}
+  if(!hotOnly){
+    if(!task&&recent&&fullAllowed&&!(manual&&preferRecent)){recent=false;task=await fullTask()}
+    if(!task&&!recent&&!manualFull){recent=true;task=await recentTask()}
+  }
   // A folder an exclude rule now covers is dropped with its subtree instead of
   // claimed (the background sweep removes the rest of what it covers).
   for(let n=0;task&&g.ignored(task.path)&&task.fid!=="0"&&n<8;n++){
@@ -295,7 +328,7 @@ async function scanStep(g:GalleryCtx,preferRecent=false,manual=false) {
     task=recent?await recentTask():await fullTask()
   }
   if(!task||g.ignored(task.path)){
-    if(!s.done&&(await query(g.db,galleryFinishFullSql,now,g.scope,s.epoch,now).run())?.meta?.changes)s=await getState(g)
+    if(!hotOnly&&!s.done&&(await query(g.db,galleryFinishFullSql,now,g.scope,s.epoch,now).run())?.meta?.changes)s=await getState(g)
     return {...publicState(s),worked:false}
   }
   // Installations from before per-folder backoff gain the counter on first use.
@@ -365,7 +398,7 @@ async function scanStep(g:GalleryCtx,preferRecent=false,manual=false) {
     // A recent first page with no changed items is the stopping boundary, not
     // proof of completeness: the weekly full pass still checks older pages.
     const finished=result.done||(recent&&changes===0&&newFolders===0)
-    const due=now+(Number(task.priority)===0?2*HOUR:task.fid==="0"?6*HOUR:changes||newFolders?6*HOUR:72*HOUR)
+    const due=now+(Number(task.priority)===0?GALLERY_HOT_RECHECK_MS:task.fid==="0"?GALLERY_ROOT_RECHECK_MS:changes||newFolders?6*HOUR:72*HOUR)
     const batch=[
       ...bulk(g.db,Q,recent?["scope","epoch","fid","path","depth","done","recent_due"]:["scope","epoch","fid","path","depth"],children,"ON CONFLICT(scope,epoch,fid) DO UPDATE SET path=excluded.path,depth=excluded.depth,page=0,done="+(s.done?1:0)+",next_check=0,recent_page=0,recent_due=-1,checked_at=0,failures=0 WHERE "+Q+".path<>excluded.path",g.scope,lease),
       ...bulk(g.db,I,["scope","epoch","fid","full_path","folder","name","kind","day","date_source","size","tag","thumb_enc","shuffle","source_updated","thumb_checked","duration_seconds"],media,"ON CONFLICT(scope,fid) DO UPDATE SET epoch=excluded.epoch,full_path=excluded.full_path,folder=excluded.folder,name=excluded.name,kind=excluded.kind,day=excluded.day,date_source=excluded.date_source,size=excluded.size,tag=excluded.tag,thumb_enc=CASE WHEN excluded.thumb_enc='' AND "+I+".full_path=excluded.full_path THEN "+I+".thumb_enc ELSE excluded.thumb_enc END,shuffle=excluded.shuffle,source_updated=excluded.source_updated,thumb_checked=excluded.thumb_checked,duration_seconds=excluded.duration_seconds",g.scope,lease),
@@ -384,7 +417,7 @@ async function scanStep(g:GalleryCtx,preferRecent=false,manual=false) {
     const results=await g.db.batch(batch)
     await settle([...claims,...results])
     const committed=!!results[results.length-1]?.meta?.changes
-    return {...publicState(await getState(g)),worked:committed,found:committed?changes:0,recent}
+    return {...publicState(await getState(g)),worked:committed,found:committed?changes:0,indexed:committed?media.length+unchanged.length:0,recent}
   }catch(e){
     // Both cursors are preserved and the claim has already backed this folder
     // off, so it does not hold up unrelated work. A hard quota failure cannot
@@ -426,31 +459,17 @@ galleryMemoryRouter.post("/rescan",async(c)=>{
 })
 // The cron handler never accepts an HTTP credential or user-selected path.
 // Only the existing root administrator of this private installation is eligible.
-export function shouldRunGalleryCron(scheduledTime:number,fullScan:boolean){
-  const t=new Date(scheduledTime),h=t.getUTCHours(),m=t.getUTCMinutes()
-  return h>=1&&h<=16&&m%5===0&&(galleryPrefersRecent(scheduledTime)||fullScan)
+export function shouldRunGalleryCron(scheduledTime:number){
+  return new Date(scheduledTime).getUTCMinutes()%5===0
 }
 export async function runGalleryCron(env:any,scheduledTime:number) {
-  if(!shouldRunGalleryCron(scheduledTime,true)||!env?.DB)return
+  if(!shouldRunGalleryCron(scheduledTime)||!env?.DB)return
   const regular=new Date(scheduledTime).getUTCMinutes()%30===0,recentSlot=galleryPrefersRecent(scheduledTime)
-  let scan=true
-  if(!recentSlot){
-    try{
-      if(!(await first(env.DB,galleryNeedsFullSql,Date.now()-AUTO_REFRESH_MS)))scan=false
-      else{
-        const b=await first(env.DB,"SELECT write_units FROM "+B+" WHERE day=?",utcDay())
-        if(Number(b?.write_units||0)>DAILY_WRITE_BUDGET-PAGE_WRITE_RESERVE)scan=false
-      }
-    }catch(e){if(missingTable(e))return;throw e}
-    // A tick with no scan to do still advances a pending exclude sweep.
-    if(!scan&&!(await gallerySweepPending(env.DB)))return
-  }
   const config=await getDb(env)
   const owner=(config.users||[]).find((u:any)=>Number(u.id)===1&&u.role===2&&!u.disabled&&norm(u.base_path)==="/")
   if(!owner)return
   const g=await contextForOwner(env,owner)
   if(!g)return
-  if(!scan){await sweepGalleryExcludes(g);return}
   // Pin an existing installation while its current credentials are still valid.
   // While not yet pinned, retry at each scheduled active tick (the first
   // successful pin makes all subsequent gallery identity checks D1-only).
@@ -464,13 +483,26 @@ export async function runGalleryCron(env:any,scheduledTime:number) {
       }
     }catch{console.warn("[GalleryIdentity] PIN_RETRY")}
   }
-  // Do not accelerate an unrelated stale scope's unfinished generation.
-  if(!recentSlot){const state=await getState(g);if(!state||publicState(state).limited||(state.done&&!publicState(state).refresh_due))return}
-  const result=await scanStep(g,recentSlot)
-  if(result.worked&&"recent" in result)console.log("[GalleryCron] indexed page",{lane:result.recent?"recent":"full",pages:result.pages,recent_pages:result.recent_pages,found:result.found||0,done:result.done})
+  const logPage=(r:any,lane?:string)=>{if(r?.worked&&"recent" in r)console.log("[GalleryCron] indexed page",{lane:lane||(r.recent?"recent":"full"),pages:r.pages,recent_pages:r.recent_pages,found:r.found||0,done:r.done})}
+  // 1. Hot folders and the root, each re-checked once due. A check that finds
+  // nothing costs one listing and a few writes; one that indexes anything is
+  // this tick's page, so one invocation never indexes more than one page.
+  let indexed=false
+  for(let i=0;i<GALLERY_HOT_PER_TICK&&!indexed;i++){
+    let r:any
+    // An upstream failure has already backed that folder off; the other work
+    // below still runs. A D1 quota failure stops the tick.
+    try{r=await scanStep(g,true,false,"hot")}catch(e){if(galleryErrorCode(e)==="DB_LIMIT")throw e;break}
+    if(!r.worked)break
+    logPage(r,"hot")
+    indexed=Number(r.indexed||0)>0
+  }
+  // 2. One page of other work: the full pass on its slots while it runs, else
+  // the other folders, newly discovered ones first.
+  if(!indexed)logPage(await scanStep(g,recentSlot,false,"rotation"))
   // Stats are generated only by scheduled work, never by a page view.
   if(regular)await refreshGalleryStats(g)
-  // After this invocation's scan step, so they never overlap its read-then-write.
+  // After this invocation's scan steps, so they never overlap its read-then-write.
   await sweepGalleryExcludes(g)
   await collectGalleryGarbage(g)
 }

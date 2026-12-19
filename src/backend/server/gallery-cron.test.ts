@@ -3,22 +3,13 @@ import { test } from "node:test"
 import { DatabaseSync } from "node:sqlite"
 import { GALLERY_CRON, shouldRunGalleryCron, galleryFidLookupSql, galleryLiveLookupSql, galleryRecentSql, galleryTaskCas, galleryStatsRefreshSql, galleryStatsMonthsSql, galleryRecentTaskSql, galleryRecentTaskArgs, galleryQueueIndexes, galleryFullTaskSql, galleryLaneTaskCas, galleryCompleteFullSql, galleryProgressSql, galleryPrefersRecent, galleryLaneBudget, galleryNeedsFullSql } from "./gallery-memory"
 
-test("cron interleaves incremental slots every 15 minutes and historical slots every five minutes",()=>{
+test("cron runs every five minutes all day; while a full pass runs every other tick goes to the recent lane",()=>{
   const at=(h:number,m:number)=>Date.UTC(2026,10,25,h,m)
-  assert.equal(GALLERY_CRON,"*/5 1-16 * * *")
-  for(const h of [1,5,16]){
-    assert.equal(shouldRunGalleryCron(at(h,0),false),true)
-    assert.equal(shouldRunGalleryCron(at(h,30),false),true)
-    assert.equal(shouldRunGalleryCron(at(h,15),false),true)
-    assert.equal(shouldRunGalleryCron(at(h,45),false),true)
-    for(const m of [0,15,30,45])assert.equal(galleryPrefersRecent(at(h,m)),true)
-    for(const m of [5,10,20,25,35,40,50,55])assert.equal(galleryPrefersRecent(at(h,m)),false)
-    assert.equal(shouldRunGalleryCron(at(h,5),false),false)
-    assert.equal(shouldRunGalleryCron(at(h,5),true),true)
-    assert.equal(shouldRunGalleryCron(at(h,1),true),false)
+  assert.equal(GALLERY_CRON,"*/5 * * * *")
+  for(let h=0;h<24;h++)for(let m=0;m<60;m++){
+    assert.equal(shouldRunGalleryCron(at(h,m)),m%5===0,h+":"+m)
+    if(m%5===0)assert.equal(galleryPrefersRecent(at(h,m)),m%10===0)
   }
-  assert.equal(shouldRunGalleryCron(at(0,0),true),false)
-  assert.equal(shouldRunGalleryCron(at(17,0),true),false)
 })
 
 test("gallery lookup plans use bounded index seeks even after ANALYZE",()=>{

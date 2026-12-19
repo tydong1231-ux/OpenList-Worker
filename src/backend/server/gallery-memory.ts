@@ -23,6 +23,12 @@ export const GALLERY_HOT_RECHECK_MS=4*60000, GALLERY_ROOT_RECHECK_MS=29*60000
 // At most this many hot/root checks per tick, so the work per tick and per day
 // stays bounded however many folders are hot.
 export const GALLERY_HOT_PER_TICK=3
+// Hot checks keep a share of each UTC day's write budget: enough for every
+// tick still to come today (a check that finds nothing writes about 9 rows)
+// plus room to index new photos. The rotation and the full pass may only use
+// what is above it, so a heavy day (a full pass refreshing thumbnails) paces
+// itself through the day and never stops the five-minute checks.
+export const GALLERY_HOT_CHECK_UNITS=12, GALLERY_HOT_INDEX_UNITS=8000
 // Leave a small part of the existing shared cap for fresh uploads late in the
 // day. This is NOT an extra allowance or another concurrent worker.
 const FULL_WRITE_LIMIT=DAILY_WRITE_BUDGET-4000
@@ -154,6 +160,15 @@ export const galleryProgressSql="SELECT COUNT(*) AS directories,COALESCE(SUM(CAS
 // While a full pass runs, every other tick's page goes to the recent lane.
 export function galleryPrefersRecent(scheduledTime:number){return new Date(scheduledTime).getUTCMinutes()%10===0}
 export function galleryLaneBudget(recent:boolean){return recent?DAILY_WRITE_BUDGET:FULL_WRITE_LIMIT}
+export function galleryHotReserve(now:number){
+  const ticks=Math.ceil((86400000-((now%86400000)+86400000)%86400000)/(5*60000))
+  return ticks*GALLERY_HOT_PER_TICK*GALLERY_HOT_CHECK_UNITS+GALLERY_HOT_INDEX_UNITS
+}
+// The most write units today's counter may show for a lane to claim a page.
+export function galleryLaneCeiling(recent:boolean,now:number,reserveHot:boolean){
+  const cap=galleryLaneBudget(recent)
+  return (reserveHot?Math.min(cap,DAILY_WRITE_BUDGET-galleryHotReserve(now)):cap)-PAGE_WRITE_RESERVE
+}
 // Delay before the next attempt after `failures` consecutive failures: the old
 // fixed retry (5 min full, 30 min recent) doubling per failure, capped at a day.
 export function galleryRetryDelay(failures:number,recent:boolean){
@@ -302,9 +317,12 @@ async function scanStep(g:GalleryCtx,preferRecent=false,manual=false,pick:Galler
   const now=Date.now(),day=utcDay(),lease=crypto.randomUUID()
   if(s.lease&&Number(s.lease_until)>now)return {...publicState(s),worked:false,busy:true}
   // Start the next complete reconciliation only on a full-work slot.
-  if(publicState(s).refresh_due&&!preferRecent&&Number(s.budget_writes||0)<=FULL_WRITE_LIMIT-PAGE_WRITE_RESERVE)s=await beginFull(g,s)
+  // The cron's rotation/full page leaves the hot checks' share untouched.
+  const reserveHot=pick==="rotation",used=Number(s.budget_writes||0)
+  if(reserveHot&&used>galleryLaneCeiling(true,now,true))return {...publicState(s),worked:false}
+  if(publicState(s).refresh_due&&!preferRecent&&used<=galleryLaneCeiling(false,now,reserveHot))s=await beginFull(g,s)
   if(s.lease&&Number(s.lease_until)>now)return {...publicState(s),worked:false,busy:true}
-  const fullAllowed=!s.done&&Number(s.budget_writes||0)<=FULL_WRITE_LIMIT-PAGE_WRITE_RESERVE
+  const fullAllowed=!s.done&&Number(s.budget_writes||0)<=galleryLaneCeiling(false,now,reserveHot)
   const manualFull=manual&&!preferRecent
   if(manualFull&&!fullAllowed)return {...publicState(s),worked:false}
   const hotOnly=pick==="hot"
@@ -337,7 +355,7 @@ async function scanStep(g:GalleryCtx,preferRecent=false,manual=false,pick:Galler
   // Atomic global budget and per-scope lease: changing mount/owner cannot reset the cap.
   const claims=await g.db.batch([
     query(g.db,"INSERT OR IGNORE INTO "+B+"(day,pages,write_units) SELECT ?,COALESCE(SUM(day_pages),0),650*COALESCE(SUM(day_pages),0) FROM "+S+" WHERE day=?",day,day),
-    query(g.db,"UPDATE "+S+" SET lease=?,lease_until=?,day_pages=CASE WHEN day=? THEN day_pages+1 ELSE 1 END,day=?,error='' WHERE scope=? AND epoch=? AND done=? AND (lease='' OR lease_until<?) AND (SELECT write_units FROM "+B+" WHERE day=?)<=? AND "+galleryLaneTaskCas,lease,now+LEASE_MS,day,day,g.scope,s.epoch,Number(s.done),now,day,galleryLaneBudget(recent)-PAGE_WRITE_RESERVE,g.scope,s.epoch,task.fid,task.path,Number(task.done),Number(task.page),Number(task.recent_page),Number(task.next_check),Number(task.recent_due),Number(task.checked_at)),
+    query(g.db,"UPDATE "+S+" SET lease=?,lease_until=?,day_pages=CASE WHEN day=? THEN day_pages+1 ELSE 1 END,day=?,error='' WHERE scope=? AND epoch=? AND done=? AND (lease='' OR lease_until<?) AND (SELECT write_units FROM "+B+" WHERE day=?)<=? AND "+galleryLaneTaskCas,lease,now+LEASE_MS,day,day,g.scope,s.epoch,Number(s.done),now,day,galleryLaneCeiling(recent,now,reserveHot),g.scope,s.epoch,task.fid,task.path,Number(task.done),Number(task.page),Number(task.recent_page),Number(task.next_check),Number(task.recent_due),Number(task.checked_at)),
     query(g.db,"UPDATE "+B+" SET pages=pages+1,write_units=write_units+? WHERE day=? AND "+guard,PAGE_WRITE_RESERVE,day,g.scope,lease),
     // The attempt counts as failed until its page commits, so an invocation that
     // dies mid-step (CPU limit, eviction) also backs this folder off.
@@ -347,13 +365,13 @@ async function scanStep(g:GalleryCtx,preferRecent=false,manual=false,pick:Galler
     const state=publicState(await getState(g))
     return {...state,worked:false,busy:!state.limited}
   }
-  // Settle the reservation against D1's own row counts (+12 for this update and
-  // margin). If accounting is unavailable, or an invocation dies first, the
+  // Settle the reservation against D1's own row counts (+2: this update and one
+  // spare). If accounting is unavailable, or an invocation dies first, the
   // conservative reservation stays.
   const settle=async(done:any[])=>{
     const n=done.map((r:any)=>r?.meta?.rows_written)
     if(!n.every((x:any)=>typeof x==="number"&&Number.isFinite(x)&&x>=0))return
-    await query(g.db,"UPDATE "+B+" SET write_units=MAX(0,write_units+?) WHERE day=?",n.reduce((a:number,x:number)=>a+x,0)+12-PAGE_WRITE_RESERVE,day).run().catch(()=>{})
+    await query(g.db,"UPDATE "+B+" SET write_units=MAX(0,write_units+?) WHERE day=?",n.reduce((a:number,x:number)=>a+x,0)+2-PAGE_WRITE_RESERVE,day).run().catch(()=>{})
   }
   let driver:any,stage:"setup"|"list"|"index"|"write"="setup"
   try{

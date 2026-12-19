@@ -100,3 +100,36 @@ test("many hot folders never starve the other folders, and each hot folder is st
   for (const [at, n] of perTick(listings.filter((l) => l.lane === "full"))) assert.ok(n <= 1, `${n} full-pass pages at ${new Date(at).toISOString()}`)
   assert.ok(units(sql, 1) < 20000, `day 2 charged ${units(sql, 1)} write units`)
 })
+
+test("on a day whose budget the other lanes have used up, the five-minute checks keep their share", async (t) => {
+  const CAMERA = "C0000camera", OLD = Array.from({ length: 12 }, (_, i) => "O" + String(i).padStart(4, "0"))
+  const HEAVY = START + DAY + 12 * 3600000
+  const uploads = [12 * 60 + 33, 15 * 60 + 2, 18 * 60 + 47, 22 * 60 + 11, 23 * 60 + 52].map((m, i) => ({ fid: "U" + i, at: START + DAY + m * MIN + 5000 }))
+  const camera = Array.from({ length: 70 }, (_, i) => photo("c" + i, "2026-12-0" + (1 + (i % 7)), i))
+  const upstream: Upstream = (fid, now) => {
+    if (fid === "0") return [album(CAMERA, "camera"), ...OLD.map((f, i) => album(f, "old-" + i))]
+    if (fid === CAMERA) return [...uploads.filter((u) => u.at <= now).reverse().map((u, i) => photo(u.fid, "2026-12-09", 500 + i)), ...camera]
+    if (OLD.includes(fid)) return [photo(fid + "p", "2018-03-03", 0)]
+    return null
+  }
+  const found = new Map<string, number>()
+  let passAtMidnight: any = null
+  const { listings } = await simulate(t, upstream, 3, (tick, db) => {
+    // A weekly pass starts at 11:30, and by noon it has used 30,000 of the 40,000 units.
+    if (tick === HEAVY - 30 * MIN) db.exec("UPDATE private_gallery_state SET completed_at=completed_at-" + 8 * DAY)
+    if (tick === START + 2 * DAY - 5 * MIN) passAtMidnight = one(db, "SELECT epoch,done FROM private_gallery_state")
+    if (tick === HEAVY - 5 * MIN) db.exec("UPDATE private_gallery_budget SET write_units=30000 WHERE day='" + new Date(HEAVY).toISOString().slice(0, 10) + "'")
+    for (const u of uploads) if (!found.has(u.fid) && seen(db, u.fid)) found.set(u.fid, tick)
+  })
+  for (const u of uploads) {
+    const at = found.get(u.fid)
+    assert.ok(at !== undefined && at - u.at <= 5 * MIN, `${u.fid} at ${new Date(u.at).toISOString()} indexed after ${at === undefined ? "never" : (at - u.at) / MIN} min`)
+  }
+  const after = listings.filter((l) => l.at >= HEAVY && l.at < START + 2 * DAY)
+  assert.ok(after.length > 144, `hot checks kept running: ${after.length}`)
+  assert.deepEqual([...new Set(after.map((l) => l.fid))].sort(), ["0", CAMERA].sort(), "only the camera folder and the root were listed for the rest of that day")
+  assert.deepEqual([Number(passAtMidnight.epoch), Number(passAtMidnight.done)], [2, 0], "the second pass waited for the next day")
+  // The next UTC day the pass resumes.
+  const nextDay = listings.filter((l) => l.at >= START + 2 * DAY && l.lane === "full")
+  assert.ok(nextDay.length > 0, "the full pass resumes the next day")
+})

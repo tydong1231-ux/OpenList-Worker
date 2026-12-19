@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { DatabaseSync } from "node:sqlite"
+import { GALLERY_HOT_PER_TICK, GALLERY_HOT_CHECK_UNITS, GALLERY_HOT_INDEX_UNITS, galleryHotReserve, galleryLaneCeiling } from "./gallery-memory"
 import { GALLERY_CRON, shouldRunGalleryCron, galleryFidLookupSql, galleryLiveLookupSql, galleryRecentSql, galleryTaskCas, galleryStatsRefreshSql, galleryStatsMonthsSql, galleryRecentTaskSql, galleryRecentTaskArgs, galleryQueueIndexes, galleryFullTaskSql, galleryLaneTaskCas, galleryCompleteFullSql, galleryProgressSql, galleryPrefersRecent, galleryLaneBudget, galleryNeedsFullSql } from "./gallery-memory"
 
 test("cron runs every five minutes all day; while a full pass runs every other tick goes to the recent lane",()=>{
@@ -9,6 +10,23 @@ test("cron runs every five minutes all day; while a full pass runs every other t
   for(let h=0;h<24;h++)for(let m=0;m<60;m++){
     assert.equal(shouldRunGalleryCron(at(h,m)),m%5===0,h+":"+m)
     if(m%5===0)assert.equal(galleryPrefersRecent(at(h,m)),m%10===0)
+  }
+})
+
+test("the hot checks' reserve covers every remaining tick of the UTC day and only ever shrinks",()=>{
+  const day=Date.UTC(2026,11,19),tick=GALLERY_HOT_PER_TICK*GALLERY_HOT_CHECK_UNITS
+  assert.equal(galleryHotReserve(day),288*tick+GALLERY_HOT_INDEX_UNITS)
+  assert.equal(galleryHotReserve(day+12*3600000),144*tick+GALLERY_HOT_INDEX_UNITS)
+  assert.equal(galleryHotReserve(day+86400000-1),tick+GALLERY_HOT_INDEX_UNITS)
+  assert.equal(galleryHotReserve(day+86400000),galleryHotReserve(day),"a new day starts a new reserve")
+  let last=Infinity
+  for(let t=day;t<day+86400000;t+=60000){
+    const r=galleryHotReserve(t);assert.ok(r<=last);last=r
+    // Hot checks may use the whole budget; the other lanes stop below the reserve.
+    assert.equal(galleryLaneCeiling(true,t,false),40000-1600)
+    assert.equal(galleryLaneCeiling(true,t,true),40000-r-1600)
+    assert.equal(galleryLaneCeiling(false,t,true),Math.min(36000,40000-r)-1600)
+    assert.ok(galleryLaneCeiling(true,t,false)-galleryLaneCeiling(true,t,true)>=r)
   }
 })
 
